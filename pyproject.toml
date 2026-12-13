@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aicity-vehicle-removal"
+version = "0.2.0"
+description = "高速固定视角基础模块：帧时域去车 + 车道区域检测"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.23",
+    "opencv-python>=4.8",
+    "Pillow>=9.0",
+]
+
+[project.scripts]
+aicity-clean-road = "vehicle_removal.__main__:main"
+aicity-lane-regions = "lane_regions.__main__:main"
+
+[tool.setuptools]
+packages = ["vehicle_removal", "lane_regions"]

@@ -1,0 +1,23 @@
+# 中间产物与运行输出
+_temp/
+outputs/
+
+# 输入样例视频与视频文件（体积大，不入库）
+数据/
+*.mp4
+*.MP4
+*.avi
+*.mov
+*.mkv
+*.webm
+
+# 工具与编辑器本地配置、调试日志
+.claude/
+.playwright-mcp/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
