@@ -20,6 +20,8 @@ import numpy as np
 from vehicle_removal import (
     DEFAULT_DURATION_S,
     DEFAULT_FRAME_STEP,
+    align_frames,
+    estimate_jitter_px,
     remove_vehicles,
     save_image,
     temporal_median,
@@ -99,11 +101,13 @@ def build_clean_image_full(
     frame_step: int = 10,
     max_samples: int = 80,
     max_working_memory_mb: float = 512.0,
+    align: bool | str = "auto",
 ) -> CleanImageResult:
     """对整段视频抽帧做时域中值，得到无车的静态路面图。
 
     固定视角下，每个像素在整段视频里大部分时间被路面覆盖，中值即可
-    把所有运动车辆擦除。抽帧上限避免长视频占用过多内存。
+    把所有运动车辆擦除；若检测到镜头抖动/漂移，则自动执行抗车流特征稳像后再取中值，
+    避免画面重影模糊。
     """
     started = time.perf_counter()
     path = Path(video_path)
@@ -136,10 +140,21 @@ def build_clean_image_full(
 
     if len(frames) < 3:
         raise ValueError(f"全片段只采到 {len(frames)} 帧，无法做时域中值")
+
+    align_note = ""
+    if align == "auto":
+        jitter = estimate_jitter_px(frames)
+        if jitter >= 0.70:
+            frames = align_frames(frames)
+            align_note = f"，自动稳像（抖动 {jitter:.1f}px）"
+    elif align:
+        frames = align_frames(frames)
+        align_note = "，已稳像"
+
     image = temporal_median(frames, max_working_memory_mb=max_working_memory_mb)
     return CleanImageResult(
         image=image,
-        source=f"全片段中值（每 {effective_step} 帧取 1 帧）",
+        source=f"全片段中值（每 {effective_step} 帧取 1 帧{align_note}）",
         fps=fps,
         total_frames=total,
         sampled_frames=len(frames),
@@ -153,6 +168,7 @@ def build_clean_image_window(
     start_time_s: float,
     duration_s: float,
     frame_step: int = 3,
+    align: bool | str = "auto",
 ) -> CleanImageResult:
     """用指定时间窗口做时域中值；适合低时延或只关心某一片段。"""
     if duration_s < 1.0 or duration_s > 6.0:
@@ -166,10 +182,12 @@ def build_clean_image_window(
         start_time_s=start_time_s,
         duration_s=duration_s,
         frame_step=frame_step,
+        align=align,
     )
+    align_note = "，自动稳像" if result.aligned else ""
     return CleanImageResult(
         image=result.image,
-        source=f"窗口 {start_time_s:g}s~{start_time_s + duration_s:g}s 中值",
+        source=f"窗口 {start_time_s:g}s~{start_time_s + duration_s:g}s 中值{align_note}",
         fps=result.sampling.fps,
         total_frames=result.sampling.total_frames,
         sampled_frames=result.sampling.frame_count,

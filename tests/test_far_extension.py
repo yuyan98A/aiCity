@@ -54,6 +54,9 @@ class EffectiveLineTest(unittest.TestCase):
         config = LaneRegionConfig(reference_width=1280)
         far = compute_far_extension(image, boundaries, (20.0, 8.0), (height, width), config)
         self.assertGreaterEqual(far.y_far_top, 0)
+        # 平坦纯色图无远景轨迹拟合出真实 VP2 时，不应硬编假爬坡 VP2 强行折弯。
+        self.assertEqual(far.model, "none")
+        self.assertIsNone(far.vp2)
 
 
 class ClipTest(unittest.TestCase):

@@ -660,6 +660,13 @@ def filter_markings(
         min_mark_area = max(16, int(round(config.marking_min_area * area_scale)))
     else:
         min_mark_area = int(config.marking_min_area)
+    lower_road = road_mask.mask[height // 2 :] > 0
+    if np.any(lower_road):
+        road_med_g = float(np.median(enhancement.gray[height // 2 :][lower_road]))
+    elif np.any(road_mask.mask > 0):
+        road_med_g = float(np.median(enhancement.gray[road_mask.mask > 0]))
+    else:
+        road_med_g = 120.0
     for label in range(1, count):
         area = int(stats[label, cv2.CC_STAT_AREA])
         if area < min_mark_area:
@@ -705,6 +712,17 @@ def filter_markings(
             continue
         if angle_from_vertical > config.marking_max_angle_from_vertical:
             continue
+
+        # 剔除深色垂直挡墙砌块/拼接缝等暗区伪亮条：其自身灰度偏暗且所处背景显著暗于路面。
+        if float((enhancement.yellow_mask[ys, xs] > 0).mean()) < 0.30:
+            comp_g = float(np.median(enhancement.gray[ys, xs]))
+            y0_loc = max(0, int(center[1]) - 18)
+            y1_loc = min(height, int(center[1]) + 19)
+            x0_loc = max(0, int(center[0]) - 18)
+            x1_loc = min(width, int(center[0]) + 19)
+            loc_g = float(np.median(enhancement.gray[y0_loc:y1_loc, x0_loc:x1_loc]))
+            if comp_g < min(155.0, road_med_g * 1.28) and loc_g < road_med_g * 0.86:
+                continue
 
         # 每 2 个像素取 1 个，控制后续拟合的规模。
         sampled = points[::2]
@@ -1105,7 +1123,7 @@ def _polar_histogram(
         index = int(round((theta + 90.0) / bin_width))
         index = max(0, min(bins - 1, index))
         histogram[index] += weight
-    kernel = np.ones(5, dtype=np.float64) / 5.0
+    kernel = np.array([1.0, 2.0, 4.0, 2.0, 1.0], dtype=np.float64) / 10.0
     smoothed = np.convolve(np.pad(histogram, (2, 2), mode="constant"), kernel, mode="valid")
     centers = -90.0 + (np.arange(bins) + 0.5) * bin_width
     return centers, histogram, smoothed, np.asarray(thetas), np.asarray(weights)
@@ -1119,6 +1137,12 @@ def polar_histogram_curve(
     """返回极角直方图的 bin 中心、原始权重和平滑曲线，供诊断图使用。"""
     centers, histogram, smoothed, _, _ = _polar_histogram(components, vp, config)
     return centers, histogram, smoothed
+
+
+def _adaptive_polar_span(theta_deg: float, base_deg: float, floor_deg: float) -> float:
+    """按 cos²θ 自适应缩放极角容差：大斜角（60°~75°）车道间距角度被压缩，防止邻近车道线被合并。"""
+    cos_t = math.cos(math.radians(theta_deg))
+    return min(base_deg, max(floor_deg, base_deg * 2.0 * (cos_t * cos_t)))
 
 
 def polar_clusters(
@@ -1144,7 +1168,8 @@ def polar_clusters(
     for index in peak_indices:
         theta = -90.0 + index * bin_width
         weight = float(smoothed[index])
-        if merged and abs(theta - merged[-1][0]) < config.polar_peak_merge_deg:
+        merge_tol = _adaptive_polar_span(theta, config.polar_peak_merge_deg, 0.55)
+        if merged and abs(theta - merged[-1][0]) < merge_tol:
             if weight > merged[-1][1]:
                 merged[-1] = (theta, weight)
         else:
@@ -1152,10 +1177,11 @@ def polar_clusters(
 
     peaks: list[PolarPeak] = []
     for theta, weight in merged:
+        win_tol = _adaptive_polar_span(theta, config.polar_peak_window_deg, 0.45)
         selected = [
             (component_theta, component_weight, component.label)
             for component_theta, component_weight, component in zip(thetas, weights, components)
-            if abs(component_theta - theta) <= config.polar_peak_window_deg
+            if abs(component_theta - theta) <= win_tol
         ]
         if not selected:
             continue
@@ -1583,11 +1609,11 @@ def fit_boundary(
     config: LaneRegionConfig = DEFAULT_CONFIG,
 ) -> Boundary:
     """用峰附近的连通域像素稳健拟合边界，必要时做远端二次曲线修正。"""
+    win_tol = _adaptive_polar_span(peak.theta, config.polar_peak_window_deg, 0.45)
     support = [
         component
         for component in components
-        if abs(_polar_angle(component.center, vp) - peak.theta)
-        <= config.polar_peak_window_deg
+        if abs(_polar_angle(component.center, vp) - peak.theta) <= win_tol
     ]
     if not support:
         coefficients = _line_from_ray(vp, peak.theta)
@@ -2333,25 +2359,113 @@ def detect_lane_regions(
             )
             return inner_b, outer_b, div_bs, False
 
-        # 无外侧实线：按已检出车道分隔线间距检查外侧是否存在完整行车道（如下沉式挡墙路）。
+        # 无外侧实线：自内边界逐条向外校验候选虚线，剔除过密墙缝并在撞到深色挡墙时停止外扩。
         if not div_bs:
             raise LaneRegionError(f"{side} 幅缺少可推断外边界的车道分隔线")
+        step_dir = -1.0 if side == "left" else 1.0
+        # 按由内到外排序（左幅 x_ref 从大到小，右幅 x_ref 从小到大）。
+        ordered_divs = sorted(
+            div_bs,
+            key=lambda b: -b.x_at(float(road_mask.ref_row))
+            if side == "left"
+            else b.x_at(float(road_mask.ref_row)),
+        )
+
+        def _strip_stats(b_in: Boundary, b_out: Boundary) -> tuple[float | None, float | None]:
+            g_vals: list[float] = []
+            t_vals: list[float] = []
+            for y_s in range(max(y_probe, 24), height - 12, 8):
+                xa = b_in.x_at(float(y_s))
+                xb = b_out.x_at(float(y_s))
+                lo_x = max(0, int(round(min(xa, xb) + 0.18 * abs(xb - xa))))
+                hi_x = min(width, int(round(max(xa, xb) - 0.18 * abs(xb - xa))))
+                if hi_x - lo_x >= 6:
+                    patch = enhancement.gray[y_s, lo_x:hi_x].astype(np.float32)
+                    g_vals.append(float(np.median(patch)))
+                    t_vals.append(float(np.mean(np.abs(np.diff(patch)))))
+            return (
+                float(np.median(g_vals)) if g_vals else None,
+                float(np.median(t_vals)) if t_vals else None,
+            )
+
+        inner_lane_g, inner_lane_t = _strip_stats(inner_b, ordered_divs[0])
+        ref_y_f = float(road_mask.ref_row)
+        step_base = abs(ordered_divs[0].x_at(ref_y_f) - inner_b.x_at(ref_y_f))
+        valid_divs: list[Boundary] = [ordered_divs[0]]
+        prev_b = ordered_divs[0]
+        for cand_b in ordered_divs[1:]:
+            gap = abs(cand_b.x_at(ref_y_f) - prev_b.x_at(ref_y_f))
+            if gap < 0.68 * max(20.0, step_base):
+                continue
+            if gap > 1.38 * max(20.0, step_base):
+                break
+            strip_g, strip_t = _strip_stats(prev_b, cand_b)
+            if inner_lane_g is not None and strip_g is not None:
+                if strip_g < 0.82 * inner_lane_g:
+                    break
+                if (
+                    strip_g < 0.92 * inner_lane_g
+                    and inner_lane_t is not None
+                    and strip_t is not None
+                    and strip_t > max(3.0, inner_lane_t * 1.6)
+                ):
+                    break
+            valid_divs.append(cand_b)
+            prev_b = cand_b
+
+        div_bs = sorted(valid_divs, key=lambda b: b.x_at(ref_y_f))
+        div_bs = [
+            Boundary(
+                name=f"{side}_divider_{idx + 1}",
+                side=side,
+                kind="divider",
+                theta=b.theta,
+                occupancy=b.occupancy,
+                coefficients=b.coefficients,
+                is_solid=b.is_solid,
+                support_labels=b.support_labels,
+                far_residual_px=b.far_residual_px,
+                corrected=b.corrected,
+            )
+            for idx, b in enumerate(div_bs)
+        ]
+
         d_out_b = div_bs[0] if side == "left" else div_bs[-1]
         k = len(div_bs)
-        step_dir = -1.0 if side == "left" else 1.0
         hits_lane = 0
         total_lane = 0
+        outer_lane_gs: list[float] = []
+        outer_lane_ts: list[float] = []
         for y_chk in range(max(y_probe, 16), height - 10, 6):
             wm_y = abs(inner_b.x_at(float(y_chk)) - d_out_b.x_at(float(y_chk)))
             lw_y = wm_y / max(1, k)
             if lw_y < 6.0:
                 continue
             xm = int(round(d_out_b.x_at(float(y_chk)) + step_dir * 0.55 * lw_y))
-            if 4 <= xm < width - 4:
+            if 6 <= xm < width - 6:
                 total_lane += 1
                 if road_allowed_mask[y_chk, xm] > 0:
                     hits_lane += 1
-        has_outer_lane = (total_lane == 0) or (hits_lane / float(total_lane) >= 0.55)
+                patch = enhancement.gray[y_chk, xm - 4 : xm + 5].astype(np.float32)
+                outer_lane_gs.append(float(np.median(patch)))
+                outer_lane_ts.append(float(np.mean(np.abs(np.diff(patch)))))
+        outer_med_g = float(np.median(outer_lane_gs)) if outer_lane_gs else None
+        outer_med_t = float(np.median(outer_lane_ts)) if outer_lane_ts else None
+        outer_lane_bright_ok = True
+        if inner_lane_g is not None and outer_med_g is not None:
+            if outer_med_g < 0.82 * inner_lane_g:
+                outer_lane_bright_ok = False
+            elif (
+                outer_med_g < 0.92 * inner_lane_g
+                and inner_lane_t is not None
+                and outer_med_t is not None
+                and outer_med_t > max(3.0, inner_lane_t * 1.6)
+            ):
+                outer_lane_bright_ok = False
+        has_outer_lane = (
+            ((total_lane == 0) or (hits_lane / float(total_lane) >= 0.55))
+            and outer_lane_bright_ok
+        )
         if has_outer_lane:
             outer_coefs = _combine_boundary_polynomials(d_out_b, inner_b, 1.0 / max(1, k))
             y_mid = 0.5 * (y_probe + height - 1)
@@ -2489,9 +2603,13 @@ def detect_lane_regions(
             if p.x_ref > right_outer.x_ref + 0.35 * est_sep_single
             and p.occupancy >= config.dashed_occupancy_min
         ]
-        if sum(1 for p in beyond_left if p.is_solid) >= 1 and len(beyond_left) >= 2:
+        if (
+            sum(1 for p in beyond_left if p.is_solid) >= 1 and len(beyond_left) >= 2
+        ) or len([p for p in beyond_left if p.occupancy >= 0.30]) >= 2:
             lock_left_shoulder = True
-        if sum(1 for p in beyond_right if p.is_solid) >= 1 and len(beyond_right) >= 2:
+        if (
+            sum(1 for p in beyond_right if p.is_solid) >= 1 and len(beyond_right) >= 2
+        ) or len([p for p in beyond_right if p.occupancy >= 0.30]) >= 2:
             lock_right_shoulder = True
         boundaries["left_outer"] = fit_boundary(
             left_outer, markings.components, vp, y_probe, "left_outer", "outer", height, config

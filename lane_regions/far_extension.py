@@ -1210,9 +1210,7 @@ def compute_far_extension(
         return _none_result(y_eff, y_knee, alpha_left, alpha_right, "no_far_clean_band", analysis)
 
     tracks = detect_far_tracks(analysis, vp1[0], config)
-    vp2 = fit_far_vp2(tracks, vp1, config)
-    if vp2 is None:
-        vp2 = (float(vp1[0]), float(vp1[1] - 73.0 * (height / 720.0)))
+    vp2_real = fit_far_vp2(tracks, vp1, config)
 
     selected = (
         select_far_core_tracks_guided(
@@ -1222,6 +1220,20 @@ def compute_far_extension(
         else None
     )
     if selected is not None:
+        vp2 = vp2_real
+        if vp2 is None:
+            # 优先由实测远景外白线轨迹交点估计 VP2，避免脱离图像硬编。
+            s_l, s_r = selected.left_outer.slope, selected.right_outer.slope
+            if abs(s_r - s_l) > 0.05:
+                y_int = (
+                    (selected.left_outer.x_ref - s_l * selected.left_outer.y_ref)
+                    - (selected.right_outer.x_ref - s_r * selected.right_outer.y_ref)
+                ) / (s_r - s_l)
+                x_int = selected.left_outer.x_at(y_int)
+                if y_int < vp1[1] - 5.0 and abs(x_int - vp1[0]) <= 240.0 * res_scale:
+                    vp2 = (float(x_int), float(y_int))
+        if vp2 is None:
+            vp2 = (float(vp1[0]), float(vp1[1] - 73.0 * (height / 720.0)))
         y_far_top, y_far_bottom = analysis.far_band
         if selected.left_inner is not None and selected.right_inner is not None:
             left_width = selected.left_inner.x_at(float(y_far_top)) - selected.left_outer.x_at(float(y_far_top))
@@ -1287,7 +1299,11 @@ def compute_far_extension(
                 mid_curve_offsets=mid_offsets,
             )
 
-    # 回退：双消失点铰接（方案 A），并用真实路面地平线限制最高延伸行，避免伸进天空。
+    # 回退：仅当远景白线轨迹确实拟合出真实 VP2（如前方明显上坡/变坡）时才做双 VP 铰接；
+    # 平坦直道无真实 VP2 时绝不硬编假爬坡消失点把桥面/直道折向天空。
+    if vp2_real is None:
+        return _none_result(y_eff, y_knee, alpha_left, alpha_right, "no_real_vp2", analysis)
+    vp2 = vp2_real
     hinge_lines = _hinge_lines(near_boundaries, vp2, y_knee)
     y_far_top = _hinge_far_top(hinge_lines, vp2, y_knee, config, res_scale)
     if y_far_top is not None:

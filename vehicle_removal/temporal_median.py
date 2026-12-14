@@ -38,9 +38,10 @@ DEFAULT_MAX_WORKING_MEMORY_MB = 512.0
 _MOTION_THRESHOLD = 30
 _MOTION_ANALYSIS_SCALE = 0.25
 
-# 平移对齐参数。
+# 平移/稳像对齐参数。
 _ALIGN_MAX_ESTIMATE_SIZE = 960
-_ALIGN_MAX_SHIFT_RATIO = 0.05
+_ALIGN_MAX_SHIFT_RATIO = 0.08
+_ALIGN_AUTO_JITTER_MIN_PX = 0.70
 
 _SUPPORTED_SAVE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 
@@ -322,24 +323,130 @@ def temporal_median(
     return result
 
 
+def _create_feature_matcher() -> tuple[cv2.Feature2D, cv2.BFMatcher]:
+    """创建对运动车辆免疫的局部特征提取与匹配器（优先 SIFT，缺失时回退 ORB）。"""
+    if hasattr(cv2, "SIFT_create"):
+        return cv2.SIFT_create(1200), cv2.BFMatcher(cv2.NORM_L2)
+    return cv2.ORB_create(1800), cv2.BFMatcher(cv2.NORM_HAMMING)
+
+
+def _estimate_affine_from_features(
+    ref_gray: np.ndarray,
+    gray: np.ndarray,
+    detector: cv2.Feature2D,
+    matcher: cv2.BFMatcher,
+    ref_kp: Sequence[cv2.KeyPoint],
+    ref_des: np.ndarray | None,
+) -> tuple[np.ndarray | None, int]:
+    """用 SIFT/ORB + RANSAC 相似变换估计 frame → ref 的对齐矩阵，自动剔除运动车辆外点。"""
+    if ref_des is None or len(ref_kp) < 12:
+        return None, 0
+    kp, des = detector.detectAndCompute(gray, None)
+    if des is None or len(kp) < 12:
+        return None, 0
+    raw_matches = matcher.knnMatch(des, ref_des, k=2)
+    good: list[cv2.DMatch] = []
+    for pair in raw_matches:
+        if len(pair) == 2 and pair[0].distance < 0.72 * pair[1].distance:
+            good.append(pair[0])
+    if len(good) < 12:
+        return None, 0
+    pts_src = np.float32([kp[m.queryIdx].pt for m in good])
+    pts_dst = np.float32([ref_kp[m.trainIdx].pt for m in good])
+    matrix, inliers = cv2.estimateAffinePartial2D(
+        pts_src,
+        pts_dst,
+        method=cv2.RANSAC,
+        ransacReprojThreshold=2.0,
+        maxIters=2000,
+        confidence=0.995,
+    )
+    if matrix is None or inliers is None:
+        return None, 0
+    inlier_count = int(inliers.sum())
+    if inlier_count < 12:
+        return None, inlier_count
+    scale_est = float(np.hypot(matrix[0, 0], matrix[1, 0]))
+    rot_deg = abs(float(np.degrees(np.arctan2(matrix[1, 0], matrix[0, 0]))))
+    if not (0.95 <= scale_est <= 1.05 and rot_deg <= 4.0):
+        return None, 0
+    return matrix.astype(np.float32), inlier_count
+
+
+def estimate_jitter_px(
+    frames: Sequence[np.ndarray] | np.ndarray,
+    *,
+    max_probes: int = 7,
+    max_estimate_size: int = 640,
+) -> float:
+    """快速抽检帧间最大抖动幅度（像素），用于决定是否需要自动防抖稳像。"""
+    frame_list = _validate_frames(frames)
+    if len(frame_list) < 2:
+        return 0.0
+    ref_index = len(frame_list) // 2
+    ref = frame_list[ref_index]
+    height, width = ref.shape[:2]
+    scale = min(1.0, float(max_estimate_size) / max(height, width))
+    ref_gray = _to_gray(ref)
+    if scale < 1.0:
+        ref_gray = cv2.resize(ref_gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+    detector, matcher = _create_feature_matcher()
+    ref_kp, ref_des = detector.detectAndCompute(ref_gray, None)
+    probe_indices = sorted(
+        {
+            int(i)
+            for i in np.linspace(0, len(frame_list) - 1, min(max_probes, len(frame_list)))
+            if int(i) != ref_index
+        }
+    )
+    hanning = cv2.createHanningWindow((ref_gray.shape[1], ref_gray.shape[0]), cv2.CV_32F)
+    ref_f = ref_gray.astype(np.float32)
+
+    max_shift = 0.0
+    for idx in probe_indices:
+        gray = _to_gray(frame_list[idx])
+        if scale < 1.0:
+            gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        mat, inliers = _estimate_affine_from_features(
+            ref_gray, gray, detector, matcher, ref_kp, ref_des
+        )
+        if mat is not None and inliers >= 12:
+            # 衡量画面四角因平移+微小旋转产生的最大位移，而非仅看左上角平移分量。
+            corners = np.array(
+                [[0.0, 0.0], [ref_gray.shape[1], 0.0], [0.0, ref_gray.shape[0]], [ref_gray.shape[1], ref_gray.shape[0]]],
+                dtype=np.float32,
+            )
+            transformed = corners @ mat[:, :2].T + mat[:, 2]
+            disp = np.hypot(transformed[:, 0] - corners[:, 0], transformed[:, 1] - corners[:, 1]) / scale
+            shift = float(np.max(disp))
+        else:
+            (dx, dy), _ = cv2.phaseCorrelate(ref_f, gray.astype(np.float32), hanning)
+            shift = float(np.hypot(dx, dy) / scale)
+        if np.isfinite(shift) and shift <= max(width, height) * _ALIGN_MAX_SHIFT_RATIO:
+            max_shift = max(max_shift, shift)
+    return max_shift
+
+
 def align_frames(
     frames: Sequence[np.ndarray] | np.ndarray,
     *,
     max_estimate_size: int = _ALIGN_MAX_ESTIMATE_SIZE,
     max_shift_ratio: float = _ALIGN_MAX_SHIFT_RATIO,
 ) -> list[np.ndarray]:
-    """以中间帧为参考，对帧序列做平移对齐。
+    """以中间帧为参考，对存在抖动/漂移的帧序列做抗车流防抖对齐。
 
-    固定视角通常不需要对齐；仅在确认存在轻微相机抖动/风吹晃动时开启。
-    只估计平移，不做旋转和缩放，避免在低纹理场景产生过度形变。
+    优先使用 SIFT/ORB + RANSAC 相似变换（平移+微小旋转/缩放），天然免疫路面运动车辆与
+    车灯干扰；若画面为低特征合成图，则回退到相位相关初始化 + ECC 平移精修。
+    对几乎无抖动的静止帧跳过重采样，避免引入插值模糊；有偏移帧采用 INTER_CUBIC 锐利重采样。
 
     Args:
         frames: 帧序列。
-        max_estimate_size: 估计平移时使用的最大边长；大图会先缩小以加速。
-        max_shift_ratio: 允许的最大平移占画面宽/高的比例，超过则认为估计失败。
+        max_estimate_size: 估计运动时使用的最大边长；大图会先缩小以加速。
+        max_shift_ratio: 允许的最大位移占画面宽/高的比例，超过则认为估计失败。
 
     Returns:
-        对齐后的帧列表；参考帧保持不变，估计失败的帧返回原图副本。
+        对齐后的帧列表；参考帧与近似静止帧保持原图，估计失败的帧返回原图副本。
     """
     frame_list = _validate_frames(frames)
     if len(frame_list) < 2:
@@ -364,6 +471,11 @@ def align_frames(
             interpolation=cv2.INTER_AREA,
         )
 
+    detector, matcher = _create_feature_matcher()
+    ref_kp, ref_des = detector.detectAndCompute(reference_gray, None)
+    hanning = cv2.createHanningWindow((reference_gray.shape[1], reference_gray.shape[0]), cv2.CV_32F)
+    ref_f = reference_gray.astype(np.float32)
+
     criteria = (
         cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
         50,
@@ -380,7 +492,56 @@ def align_frames(
         if scale < 1.0:
             gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
 
+        # 路径 A：局部特征 + RANSAC 相似变换（抗车流、抗大位移与微小晃动旋转）。
+        affine, inliers = _estimate_affine_from_features(
+            reference_gray, gray, detector, matcher, ref_kp, ref_des
+        )
+        if affine is not None and inliers >= 12:
+            full_mat = affine.copy()
+            full_mat[0, 2] /= scale
+            full_mat[1, 2] /= scale
+            dx = float(full_mat[0, 2])
+            dy = float(full_mat[1, 2])
+            rot_deg = abs(float(np.degrees(np.arctan2(full_mat[1, 0], full_mat[0, 0]))))
+            scale_est = float(np.hypot(full_mat[0, 0], full_mat[1, 0]))
+            if (
+                np.isfinite(dx)
+                and np.isfinite(dy)
+                and abs(dx) <= width * max_shift_ratio
+                and abs(dy) <= height * max_shift_ratio
+            ):
+                if (
+                    float(np.hypot(dx, dy)) < 0.35
+                    and rot_deg < 0.03
+                    and abs(scale_est - 1.0) < 0.0008
+                ):
+                    aligned_frames.append(frame.copy())
+                else:
+                    aligned_frames.append(
+                        cv2.warpAffine(
+                            frame,
+                            full_mat,
+                            (width, height),
+                            flags=cv2.INTER_CUBIC,
+                            borderMode=cv2.BORDER_REPLICATE,
+                        )
+                    )
+                continue
+
+        # 路径 B：低特征纹理回退——相位相关粗对齐 + ECC 平移精修。
         warp = np.eye(2, 3, dtype=np.float32)
+        try:
+            (pdx, pdy), _ = cv2.phaseCorrelate(ref_f, gray.astype(np.float32), hanning)
+            if (
+                np.isfinite(pdx)
+                and np.isfinite(pdy)
+                and abs(pdx) <= reference_gray.shape[1] * max_shift_ratio
+                and abs(pdy) <= reference_gray.shape[0] * max_shift_ratio
+            ):
+                warp[0, 2] = float(pdx)
+                warp[1, 2] = float(pdy)
+        except cv2.error:
+            pass
         try:
             _, warp = cv2.findTransformECC(
                 reference_gray,
@@ -392,8 +553,7 @@ def align_frames(
                 5,
             )
         except cv2.error:
-            aligned_frames.append(frame.copy())
-            continue
+            pass
 
         dx = float(warp[0, 2]) / scale
         dy = float(warp[1, 2]) / scale
@@ -405,6 +565,9 @@ def align_frames(
         ):
             aligned_frames.append(frame.copy())
             continue
+        if float(np.hypot(dx, dy)) < 0.35:
+            aligned_frames.append(frame.copy())
+            continue
 
         translation = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
         aligned_frames.append(
@@ -412,7 +575,7 @@ def align_frames(
                 frame,
                 translation,
                 (width, height),
-                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
                 borderMode=cv2.BORDER_REPLICATE,
             )
         )
@@ -463,7 +626,7 @@ def remove_vehicles(
     start_time_s: float = 0.0,
     duration_s: float = DEFAULT_DURATION_S,
     frame_step: int = DEFAULT_FRAME_STEP,
-    align: bool = False,
+    align: bool | str = False,
     max_working_memory_mb: float = DEFAULT_MAX_WORKING_MEMORY_MB,
 ) -> RemovalResult:
     """从视频窗口生成一张去车后的纯净路面图。
@@ -508,7 +671,11 @@ def remove_vehicles(
             stacklevel=2,
         )
 
-    processed_frames: Sequence[np.ndarray] = align_frames(frames) if align else frames
+    if align == "auto":
+        do_align = estimate_jitter_px(frames) >= _ALIGN_AUTO_JITTER_MIN_PX
+    else:
+        do_align = bool(align)
+    processed_frames: Sequence[np.ndarray] = align_frames(frames) if do_align else frames
     image = temporal_median(
         processed_frames,
         max_working_memory_mb=max_working_memory_mb,
@@ -520,7 +687,7 @@ def remove_vehicles(
         sampling=info,
         motion_ratio=motion_ratio,
         elapsed_s=time.perf_counter() - started_at,
-        aligned=align,
+        aligned=do_align,
     )
 
 
@@ -574,6 +741,7 @@ __all__ = [
     "RemovalResult",
     "SamplingInfo",
     "align_frames",
+    "estimate_jitter_px",
     "read_sampled_frames",
     "remove_vehicles",
     "save_image",

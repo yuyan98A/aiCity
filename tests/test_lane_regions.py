@@ -291,6 +291,23 @@ class PolarTest(unittest.TestCase):
         self.assertTrue(any(abs(angle - 0.0) < 2.0 for angle in angles))
         self.assertTrue(any(abs(angle - 45.0) < 2.0 for angle in angles))
 
+    def test_oblique_closely_spaced_peaks_not_merged(self) -> None:
+        """大斜角（68°~72°）下相邻车道线极角差 < 2° 时，自适应合并容差应保留全部独立峰。"""
+        vp = (20.0, 8.0)
+        coords = []
+        for theta_deg in (68.1, 70.4, 72.2):
+            slope = math.tan(math.radians(theta_deg))
+            for y in (125.0, 165.0, 210.0):
+                coords.append((vp[0] + slope * (y - vp[1]), y))
+        components = tuple(
+            self._component(pt, 90, idx + 1) for idx, pt in enumerate(coords)
+        )
+        peaks = polar_clusters(components, vp, ref_row=220, config=LaneRegionConfig())
+        angles = sorted(peak.theta for peak in peaks)
+        self.assertEqual(len(angles), 3)
+        for expected in (68.1, 70.4, 72.2):
+            self.assertTrue(any(abs(a - expected) < 0.6 for a in angles))
+
 
 class FarCurveCorrectionTest(unittest.TestCase):
     def test_quadratic_correction_when_far_strip_deviates(self) -> None:

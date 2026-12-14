@@ -15,6 +15,7 @@ import numpy as np
 
 from vehicle_removal import (
     align_frames,
+    estimate_jitter_px,
     read_sampled_frames,
     remove_vehicles,
     save_image,
@@ -203,6 +204,41 @@ class AlignmentTest(unittest.TestCase):
         before_two = float(np.abs(shifted_two.astype(np.float32) - base).mean())
         after_two = float(np.abs(aligned[3].astype(np.float32) - base).mean())
         self.assertLess(after_two, before_two * 0.5)
+
+    def test_feature_alignment_handles_large_drift_with_moving_cars(self) -> None:
+        """存在大幅镜头漂移与路面运动车辆时，特征稳像应抗车流干扰并显著恢复清晰度。"""
+        rng = np.random.default_rng(23)
+        height, width = 240, 320
+        base = rng.integers(70, 130, size=(height, width, 3), dtype=np.uint8)
+        # 在两侧添加静态建筑/挡墙纹理与清晰车道白线。
+        for y in range(10, height - 10, 24):
+            cv2.rectangle(base, (12, y), (46, y + 14), (170, 175, 180), -1)
+            cv2.rectangle(base, (width - 48, y), (width - 14, y + 14), (170, 175, 180), -1)
+        cv2.line(base, (120, 0), (100, height - 1), (245, 245, 245), 4)
+        cv2.line(base, (200, 0), (220, height - 1), (245, 245, 245), 4)
+
+        shifts = [(-2.0, -10.0), (-1.0, -5.0), (0.0, 0.0), (1.5, 6.0), (2.5, 11.0)]
+        frames = []
+        for idx, (dx, dy) in enumerate(shifts):
+            frame = base.copy()
+            # 画面中央加入高速移动亮车，测试稳像不受车辆牵引。
+            car_y = 20 + idx * 44
+            cv2.rectangle(frame, (140, car_y), (182, min(height - 1, car_y + 32)), (250, 250, 250), -1)
+            mat = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
+            warped = cv2.warpAffine(frame, mat, (width, height), borderMode=cv2.BORDER_REPLICATE)
+            frames.append(warped)
+
+        jitter = estimate_jitter_px(frames)
+        self.assertGreater(jitter, 8.0)
+
+        raw_med = temporal_median(frames)
+        aln_med = temporal_median(align_frames(frames))
+        # 在未越界的中心区域比对还原精度。
+        roi = (slice(25, height - 25), slice(20, width - 20))
+        raw_err = float(np.abs(raw_med[roi].astype(np.float32) - base[roi]).mean())
+        aln_err = float(np.abs(aln_med[roi].astype(np.float32) - base[roi]).mean())
+        self.assertLess(aln_err, raw_err * 0.5)
+        self.assertLess(aln_err, 5.0)
 
 
 class SaveImageTest(unittest.TestCase):
