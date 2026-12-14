@@ -18,6 +18,7 @@ from lane_regions.far_extension import (
     FarTrack,
     SelectedFarTracks,
     compute_effective_line,
+    compute_far_extension,
     select_far_core_tracks_guided,
 )
 from lane_regions.pipeline import build_clean_image_full
@@ -37,6 +38,22 @@ class EffectiveLineTest(unittest.TestCase):
         y_eff = compute_effective_line(boundaries, (720, 1280), config)
         # width(y) = 0.5y - 60 → 40px 在 y=200。
         self.assertAlmostEqual(y_eff, 200.0, delta=1.5)
+
+    def test_high_horizon_never_yields_negative_y_far_top(self) -> None:
+        """高天际线/小分辨率下 VP2_y < 0 时，y_far_top 必须钳制在 >= 0 的画面范围内。"""
+        height, width = 340, 640
+        image = np.full((height, width, 3), (122, 124, 126), dtype=np.uint8)
+        boundaries = {
+            "pavement_left": Boundary("pavement_left", "left", "pavement", 0, 1, (15.0, 0.10), True, ()),
+            "left_outer": Boundary("left_outer", "left", "outer", 0, 1, (35.0, 0.20), True, ()),
+            "left_inner": Boundary("left_inner", "left", "inner", 0, 1, (65.0, 1.10), True, ()),
+            "right_inner": Boundary("right_inner", "right", "inner", 0, 1, (90.0, 1.35), True, ()),
+            "right_outer": Boundary("right_outer", "right", "outer", 0, 1, (120.0, 1.95), True, ()),
+            "pavement_right": Boundary("pavement_right", "right", "pavement", 0, 1, (135.0, 2.05), True, ()),
+        }
+        config = LaneRegionConfig(reference_width=1280)
+        far = compute_far_extension(image, boundaries, (20.0, 8.0), (height, width), config)
+        self.assertGreaterEqual(far.y_far_top, 0)
 
 
 class ClipTest(unittest.TestCase):

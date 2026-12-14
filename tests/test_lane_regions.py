@@ -152,6 +152,84 @@ class RoadMaskTest(unittest.TestCase):
             self.assertGreater(ratio, 0.45)
             self.assertLess(ratio, 0.58)
 
+    def test_dusk_blue_color_cast_auto_white_balance(self) -> None:
+        """傍晚冷蓝偏色且路面直达顶边的大俯角画面应自动白平衡恢复路面并检出全车道。"""
+        height, width = 480, 640
+        vp = (320.0, -120.0)
+        # 冷蓝色调沥青：B=165, G=126, R=96（|R-B|=69, S≈107，常规中性灰阈值下为 0 种子）。
+        image = np.full((height, width, 3), (165, 126, 96), dtype=np.uint8)
+        rng = np.random.default_rng(7)
+        wall_noise = rng.integers(25, 195, size=(height, width), dtype=np.uint8)
+
+        def rx(slope: float, y: int) -> int:
+            return int(round(vp[0] + slope * (y - vp[1])))
+
+        # 两侧高纹理挡墙。
+        for y in range(height):
+            xl = max(0, min(width, rx(-0.56, y)))
+            xr = max(0, min(width, rx(0.56, y)))
+            if xl > 0:
+                image[y, :xl, 0] = wall_noise[y, :xl]
+                image[y, :xl, 1] = wall_noise[y, :xl]
+                image[y, :xl, 2] = wall_noise[y, :xl]
+            if xr < width:
+                image[y, xr:, 0] = wall_noise[y, xr:]
+                image[y, xr:, 1] = wall_noise[y, xr:]
+                image[y, xr:, 2] = wall_noise[y, xr:]
+
+        # 左右边缘实线 + 2 条车道虚线（共 3 车道）。
+        for s in (-0.52, 0.52):
+            cv2.line(image, (rx(s, 0), 0), (rx(s, height - 1), height - 1), (242, 238, 230), 5)
+        for s in (-0.17, 0.17):
+            for y0 in range(15, height - 30, 85):
+                y1 = min(height - 1, y0 + 42)
+                cv2.line(image, (rx(s, y0), y0), (rx(s, y1), y1), (240, 235, 228), 4)
+
+        config = LaneRegionConfig(road_close_kernel=21, road_open_kernel=5, reference_width=640)
+        res = detect_lane_regions(image, config)
+        self.assertIn("main_road", res.regions)
+        self.assertEqual(res.regions["main_road"].lane_count, 3)
+        self.assertEqual(res.y_top, 0)
+
+    def test_walled_dual_carriageway_without_outer_solid_infers_lanes(self) -> None:
+        """无外侧实线与应急车道的下沉式挡墙双幅路应保留全部虚线车道，不把虚线误升格为外边界。"""
+        height, width = 540, 960
+        vp = (480.0, -40.0)
+        image = np.full((height, width, 3), (126, 128, 130), dtype=np.uint8)
+        rng = np.random.default_rng(11)
+        wall = rng.integers(35, 115, size=(height, width), dtype=np.uint8)
+
+        def rx(slope: float, y: int) -> int:
+            return int(round(vp[0] + slope * (y - vp[1])))
+
+        # 中央绿化隔离带 + 两侧挡墙（挡墙灰度不高于沥青，无外侧白实线）。
+        med_poly = np.array(
+            [[rx(-0.05, 0), 0], [rx(0.05, 0), 0], [rx(0.05, height - 1), height - 1], [rx(-0.05, height - 1), height - 1]],
+            np.int32,
+        )
+        cv2.fillPoly(image, [med_poly], (45, 120, 65))
+        for y in range(height):
+            xl = max(0, min(width, rx(-0.98, y)))
+            xr = max(0, min(width, rx(0.98, y)))
+            if xl > 0:
+                image[y, :xl] = np.stack([wall[y, :xl]] * 3, axis=-1)
+            if xr < width:
+                image[y, xr:] = np.stack([wall[y, xr:]] * 3, axis=-1)
+
+        # 仅画内侧实线 + 每侧 2 条车道虚线（每侧 3 车道，无外侧实线）。
+        for s in (-0.11, 0.11):
+            cv2.line(image, (rx(s, 0), 0), (rx(s, height - 1), height - 1), (245, 245, 245), 5)
+        for s in (-0.38, -0.68, 0.38, 0.68):
+            for y0 in range(20, height - 25, 90):
+                y1 = min(height - 1, y0 + 44)
+                cv2.line(image, (rx(s, y0), y0), (rx(s, y1), y1), (242, 242, 242), 4)
+
+        config = LaneRegionConfig(road_close_kernel=21, road_open_kernel=5, reference_width=960)
+        res = detect_lane_regions(image, config)
+        self.assertEqual(set(res.regions), {"left_main_road", "right_main_road"})
+        self.assertEqual(res.regions["left_main_road"].lane_count, 3)
+        self.assertEqual(res.regions["right_main_road"].lane_count, 3)
+
 
 class VanishingPointTest(unittest.TestCase):
     def test_ransac_recovers_known_vp(self) -> None:

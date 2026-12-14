@@ -329,7 +329,7 @@ def build_region_layer(
 
     # 默认只保留轻量纤细的 y_eff 有效统计线，不在窄远景路面上堆叠靶标与辅助射线；
     # 完整几何证据（VP1/VP2/射线/轨迹）展示在诊断面板 ④ 和 ⑥ 中。
-    if 0 <= result.y_top < height:
+    if 6 < result.y_top < height:
         anchor_mask = np.zeros((height, width), dtype=np.uint8)
         _draw_anchor_line(anchor_mask, int(result.y_top), result, pad=10, thickness=1)
         overlay[anchor_mask > 0] = (0, 235, 255)
@@ -337,7 +337,7 @@ def build_region_layer(
         text_mask = np.zeros((height, width), dtype=np.uint8)
         x_text = min(
             width - 110,
-            int(far.extended_x("pavement_right", float(result.y_top), result.boundaries)) + 16,
+            max(8, int(far.extended_x("pavement_right", float(result.y_top), result.boundaries)) + 16),
         )
         cv2.putText(
             text_mask,
@@ -423,20 +423,12 @@ def _annotate_regions(
         draw.text(xy, text, font=font, anchor=anchor, fill=color + (255,))
         draw_alpha.text(xy, text, font=font, anchor=anchor, fill=255)
 
+    ui_scale = max(0.58, min(1.0, min(width / 1180.0, height / 660.0)))
+
+    def _sc(px: float, minimum: int = 1) -> int:
+        return max(minimum, int(round(px * ui_scale)))
+
     if include_legend:
-        legend_w, legend_h = 440, 196
-        legend_x, legend_y = width - 16 - legend_w, 16
-        draw.rounded_rectangle(
-            (legend_x, legend_y, legend_x + legend_w, legend_y + legend_h),
-            radius=10,
-            fill=(18, 22, 30, 225),
-        )
-        draw_alpha.rounded_rectangle(
-            (legend_x, legend_y, legend_x + legend_w, legend_y + legend_h),
-            radius=10,
-            fill=225,
-        )
-        put_text((legend_x + 16, legend_y + 10), "车道区域检测结果", 22)
         rows = [
             ("main_road", "主行车道"),
             ("left_main_road", "左幅行车道"),
@@ -444,31 +436,56 @@ def _annotate_regions(
             ("right_main_road", "右幅行车道"),
             ("right_emergency_lane", "右幅应急车道"),
         ]
-        row_y = legend_y + 44
-        for key, default_name in rows:
-            region = result.regions.get(key)
-            if region is None:
-                continue
+        active_rows = [
+            (key, default_name)
+            for key, default_name in rows
+            if result.regions.get(key) is not None
+        ]
+        row_step = _sc(26, 15)
+        top_pad = _sc(44, 26)
+        bottom_pad = _sc(48, 28)
+        legend_w = _sc(440, 250)
+        legend_h = top_pad + len(active_rows) * row_step + bottom_pad
+        margin_px = _sc(16, 8)
+        legend_x, legend_y = max(4, width - margin_px - legend_w), margin_px
+        rad = _sc(10, 6)
+        draw.rounded_rectangle(
+            (legend_x, legend_y, legend_x + legend_w, legend_y + legend_h),
+            radius=rad,
+            fill=(18, 22, 30, 225),
+        )
+        draw_alpha.rounded_rectangle(
+            (legend_x, legend_y, legend_x + legend_w, legend_y + legend_h),
+            radius=rad,
+            fill=225,
+        )
+        pad_x = _sc(16, 10)
+        put_text((legend_x + pad_x, legend_y + _sc(10, 6)), "车道区域检测结果", _sc(22, 13))
+        row_y = legend_y + top_pad
+        swatch_w = _sc(18, 11)
+        swatch_h = _sc(16, 10)
+        for key, default_name in active_rows:
+            region = result.regions[key]
             color = _bgr_to_rgb(region.color_bgr)
+            sy0 = row_y + _sc(2, 1)
             draw.rounded_rectangle(
-                (legend_x + 16, row_y + 2, legend_x + 34, row_y + 18),
-                radius=3,
+                (legend_x + pad_x, sy0, legend_x + pad_x + swatch_w, sy0 + swatch_h),
+                radius=max(2, _sc(3, 2)),
                 fill=color + (255,),
             )
             draw_alpha.rounded_rectangle(
-                (legend_x + 16, row_y + 2, legend_x + 34, row_y + 18),
-                radius=3,
+                (legend_x + pad_x, sy0, legend_x + pad_x + swatch_w, sy0 + swatch_h),
+                radius=max(2, _sc(3, 2)),
                 fill=255,
             )
             lane_text = f" · {region.lane_count} 车道" if region.lane_count else ""
             put_text(
-                (legend_x + 44, row_y),
+                (legend_x + pad_x + swatch_w + _sc(10, 6), row_y),
                 f"{default_name}{lane_text}   {region.effective_area_ratio * 100:.1f}% 有效",
-                16,
+                _sc(16, 10),
                 color=(235, 238, 242),
             )
-            row_y += 26
-        vp_x, vp_y = result.vanishing_point
+            row_y += row_step
         far = result.far_extension
         model_text = {
             "section": "远景截面跟踪",
@@ -479,25 +496,25 @@ def _annotate_regions(
             f"VP2 ({far.vp2[0]:.0f}, {far.vp2[1]:.0f}) · " if far.vp2 is not None else ""
         )
         put_text(
-            (legend_x + 16, legend_y + legend_h - 42),
-            f"{vp2_text}y_eff {result.y_top} · y_knee {far.y_knee} · y_far {far.y_far_top}",
-            11,
+            (legend_x + pad_x, legend_y + legend_h - _sc(42, 24)),
+            f"{vp2_text}y_eff {result.y_top} · y_knee {far.y_knee} · y_far {max(0, far.y_far_top)}",
+            _sc(11, 8),
             color=(170, 180, 195),
         )
         put_text(
-            (legend_x + 16, legend_y + legend_h - 22),
+            (legend_x + pad_x, legend_y + legend_h - _sc(22, 13)),
             f"面积 = y≥y_eff 的有效分母 · {model_text}",
-            10,
+            _sc(10, 8),
             color=(150, 160, 175),
         )
 
     if include_labels:
         placements = [
-            ("main_road", 0.72, 22),
-            ("left_main_road", 0.72, 22),
-            ("right_main_road", 0.72, 22),
-            ("left_emergency_lane", 0.82, 16),
-            ("right_emergency_lane", 0.52, 16),
+            ("main_road", 0.72, _sc(22, 13)),
+            ("left_main_road", 0.72, _sc(22, 13)),
+            ("right_main_road", 0.72, _sc(22, 13)),
+            ("left_emergency_lane", 0.82, _sc(16, 10)),
+            ("right_emergency_lane", 0.52, _sc(16, 10)),
         ]
         for key, ratio, size in placements:
             region = result.regions.get(key)
@@ -506,7 +523,13 @@ def _annotate_regions(
             y = int(ratio * height)
             xs = np.flatnonzero(region.mask[y] > 0)
             if xs.size == 0:
-                continue
+                ys_valid = np.flatnonzero(region.mask.any(axis=1))
+                if ys_valid.size == 0:
+                    continue
+                y = int(np.percentile(ys_valid, 65))
+                xs = np.flatnonzero(region.mask[y] > 0)
+                if xs.size == 0:
+                    continue
             center_x = int((xs[0] + xs[-1]) / 2)
             if region.kind == "main_road":
                 text = f"{region.name} · {region.lane_count} 车道"
@@ -810,7 +833,7 @@ def _vp_panel(image: np.ndarray, result: LaneRegionResult, font_path: str | None
             if far.vp2 is not None
             else f"主消失点 VP=({vp[0]:.0f}, {vp[1]:.0f}) · 内点 {len(inliers)}/{len(result.vp_segments)}",
             "x": 16,
-            "y": point[1] + 18,
+            "y": max(54, min(height - 38, point[1] + 18)),
             "size": 18,
             "color": (255, 255, 255),
             "box": (20, 24, 32),

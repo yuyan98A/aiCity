@@ -307,8 +307,8 @@ def compute_effective_line(
         width_min = base_width * lane_factor
         value: float | None = None
         start = min(height - 2, int(0.55 * height))
-        stop = max(1, int(0.10 * height))
-        for y in range(start, stop, -1):
+        stop = max(0, int(math.ceil(vp[1])) + 2) if vp is not None else 0
+        for y in range(start, stop - 1, -1):
             w = near_boundaries[right_name].x_at(y) - near_boundaries[left_name].x_at(y)
             if w >= width_min:
                 value = float(y)
@@ -1192,14 +1192,18 @@ def compute_far_extension(
     height, width = image_shape
     res_scale = width / float(config.reference_width)
     y_eff = compute_effective_line(near_boundaries, image_shape, config, vp1, lane_counts=lane_counts)
-    y_eff = max(float(vp1[1] + 15), min(float(height - 20), y_eff))
+    y_eff_min = max(0.0, float(vp1[1] + 15.0))
+    y_eff = max(y_eff_min, min(float(height - 20), y_eff))
     y_knee = int(round(y_eff + config.knee_offset_px))
-    y_knee = max(int(vp1[1]) + 20, min(height - 10, y_knee))
+    y_knee = max(int(round(y_eff)) + 4, int(vp1[1]) + 20, 8)
+    y_knee = min(height - 10, y_knee)
     alpha_left = _emergency_alpha(near_boundaries, "left", y_knee)
     alpha_right = _emergency_alpha(near_boundaries, "right", y_knee)
 
     if not config.far_extension_enabled:
         return _none_result(y_eff, y_knee, alpha_left, alpha_right, "disabled")
+    if y_eff <= 6.0 or (vp1[1] < 0.0 and y_eff <= 0.12 * height):
+        return _none_result(0.0, max(8, int(round(config.knee_offset_px))), alpha_left, alpha_right, "overhead_reached_top")
 
     analysis = analyze_far_roi(image, vp1, y_eff, config, near_boundaries=near_boundaries)
     if analysis.far_band is None:
@@ -1430,7 +1434,8 @@ def _hinge_far_top(
     result: int | None = None
     min_main = config.far_min_main_width_px * res_scale
     min_total = config.far_min_total_width_px * res_scale
-    for y in range(y_knee - 1, int(vp2[1]) + 5, -1):
+    stop_y = max(0, int(vp2[1]) + 5)
+    for y in range(y_knee - 1, stop_y - 1, -1):
         values = {name: slope * y + intercept for name, (slope, intercept) in hinge_lines.items()}
         if "left_inner" in values and "right_inner" in values:
             left_width = values["left_inner"] - values["left_outer"]

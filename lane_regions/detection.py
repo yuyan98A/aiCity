@@ -295,7 +295,12 @@ def _ray_x(vp: tuple[float, float], theta_deg: float, y: float) -> float:
 # ---------------------------------------------------------------------------
 
 
-def enhance_markings(image: np.ndarray, config: LaneRegionConfig = DEFAULT_CONFIG) -> EnhancementResult:
+def enhance_markings(
+    image: np.ndarray,
+    config: LaneRegionConfig = DEFAULT_CONFIG,
+    *,
+    road_mask: RoadMaskResult | None = None,
+) -> EnhancementResult:
     """按近/中/远三个水平带做白顶帽，并补检黄色标线。"""
     height, width = image.shape[:2]
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -304,23 +309,58 @@ def enhance_markings(image: np.ndarray, config: LaneRegionConfig = DEFAULT_CONFI
 
     strip_bounds = tuple(int(round(ratio * height)) for ratio in config.strip_splits)
     tophat = np.zeros_like(gray)
+    tophat_mask = np.zeros_like(gray)
+    yellow_tophat = np.zeros_like(gray)
+
+    raw_sky_cut = int(config.road_y_min_ratio * height)
+    if road_mask is not None:
+        top_has_sky = not bool(road_mask.mask[: max(4, int(0.06 * height))].any())
+    elif raw_sky_cut > 4:
+        top_v = float(np.median(hsv[:raw_sky_cut, :, 2]))
+        top_p85 = float(np.percentile(hsv[:raw_sky_cut, :, 2], 85))
+        top_has_sky = top_v >= 168.0 or (top_p85 >= 195.0 and top_v >= 145.0)
+    else:
+        top_has_sky = False
+
+    # 大俯角监控（画面顶边无天空，路面直通 y=0）：补齐 0~strip_bounds[0] 顶带顶帽，并适度放宽远带核宽与阈值。
+    if not top_has_sky and strip_bounds[0] >= 4:
+        y_top_end = min(height, strip_bounds[0])
+        k_top = _scaled_odd(max(15, int(config.tophat_kernels[1])), width, config.reference_width)
+        se_top = cv2.getStructuringElement(cv2.MORPH_RECT, (k_top, 1))
+        th_top = cv2.morphologyEx(gray[:y_top_end], cv2.MORPH_TOPHAT, se_top)
+        tophat[:y_top_end] = th_top
+        th_top_val = max(14, int(round(config.tophat_threshold * 0.76)))
+        bg_top = gray[:y_top_end].astype(np.float32) - th_top.astype(np.float32)
+        local_th_top = np.clip(th_top_val * (255.0 - bg_top) / 120.0, 9.5, float(th_top_val))
+        tophat_mask[:y_top_end] = (th_top.astype(np.float32) > local_th_top).astype(np.uint8) * 255
+        yellow_tophat[:y_top_end] = cv2.morphologyEx(lab[:y_top_end, :, 2], cv2.MORPH_TOPHAT, se_top)
+
+    strip_thresh_factors = (1.0, 1.0, 1.0) if top_has_sky else (0.80, 0.90, 1.0)
     for index, kernel_width in enumerate(config.tophat_kernels):
         y0 = max(0, min(height, strip_bounds[index]))
         y1 = max(0, min(height, strip_bounds[index + 1]))
         if y1 - y0 < 2:
             continue
-        k_w = _scaled_odd(int(kernel_width), width, config.reference_width)
+        eff_kw = int(kernel_width) if top_has_sky else max(int(kernel_width), 15 if index == 0 else int(kernel_width))
+        k_w = _scaled_odd(eff_kw, width, config.reference_width)
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k_w, 1))
-        tophat[y0:y1] = cv2.morphologyEx(gray[y0:y1], cv2.MORPH_TOPHAT, kernel)
+        strip_th = cv2.morphologyEx(gray[y0:y1], cv2.MORPH_TOPHAT, kernel)
+        tophat[y0:y1] = strip_th
+        factor = strip_thresh_factors[index] if index < len(strip_thresh_factors) else 1.0
+        th_val = max(14, int(round(config.tophat_threshold * factor)))
+        bg_strip = gray[y0:y1].astype(np.float32) - strip_th.astype(np.float32)
+        local_th = np.clip(th_val * (255.0 - bg_strip) / 120.0, 9.5, float(th_val))
+        tophat_mask[y0:y1] = (strip_th.astype(np.float32) > local_th).astype(np.uint8) * 255
+        yellow_tophat[y0:y1] = cv2.morphologyEx(lab[y0:y1, :, 2], cv2.MORPH_TOPHAT, kernel)
 
-    tophat_mask = (tophat > int(config.tophat_threshold)).astype(np.uint8) * 255
-
+    # 黄线不仅要求颜色在黄区，还必须是细窄顶帽亮条，防止整片黄绿草坪/中分带被误判为黄线。
     yellow_hsv = (
         (hsv[:, :, 0] >= config.yellow_hue_min)
-        & (hsv[:, :, 0] <= config.yellow_hue_max)
+        & (hsv[:, :, 0] <= min(config.yellow_hue_max, 36))
         & (hsv[:, :, 1] >= config.yellow_s_min)
         & (hsv[:, :, 2] >= config.yellow_v_min)
         & (lab[:, :, 2] >= config.yellow_lab_b_min)
+        & (yellow_tophat > 10)
     )
     yellow_mask = yellow_hsv.astype(np.uint8) * 255
 
@@ -351,40 +391,78 @@ def build_road_mask(image: np.ndarray, config: LaneRegionConfig = DEFAULT_CONFIG
     """
     height, width = image.shape[:2]
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    saturation = hsv[:, :, 1]
-    value = hsv[:, :, 2]
-    red_blue_gap = np.abs(
-        image[:, :, 2].astype(np.int16) - image[:, :, 0].astype(np.int16)
-    )
     texture = _local_std(gray, config.road_texture_window)
 
-    candidate = (
-        (saturation < config.road_s_max)
-        & (value > config.road_v_min)
-        & (value < config.road_v_max)
-        & (texture < config.road_texture_max)
-        & (red_blue_gap < config.road_rb_max)
-    ).astype(np.uint8) * 255
-    candidate[: int(config.road_y_min_ratio * height)] = 0
+    # 若画面顶部 15% 并非高亮度天空（例如大俯角监控路面直通顶边 y=0），不再一刀切掉顶部路面。
+    raw_sky_cut = int(config.road_y_min_ratio * height)
+    if raw_sky_cut > 4:
+        top_hsv = cv2.cvtColor(image[:raw_sky_cut], cv2.COLOR_BGR2HSV)
+        top_patch_v = float(np.median(top_hsv[:, :, 2]))
+        top_patch_s = float(np.median(top_hsv[:, :, 1]))
+        top_p85_v = float(np.percentile(top_hsv[:, :, 2], 85))
+        # 天空通常整体高明度（V>=170）或含高亮度低饱和天际线（P85>=200, S<60）；大俯角纯路面顶边无天空。
+        y_sky_cut = raw_sky_cut if (top_patch_v >= 170.0 or (top_p85_v >= 200.0 and top_patch_s < 60.0)) else 0
+    else:
+        y_sky_cut = 0
 
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate, connectivity=8)
-    kept = np.zeros_like(candidate)
-    kept_labels: list[int] = []
-    min_area = max(int(config.road_min_area), int(config.road_min_area_ratio * height * width))
-    for label in range(1, count):
-        x, y, w, h, area = (int(v) for v in stats[label])
-        if area < min_area:
-            continue
-        touches_bottom = y + h >= 0.90 * height
-        touches_side = (
-            (x <= 2 or x + w >= width - 2)
-            and y + h > 0.35 * height
-            and h > 0.12 * height
+    def _extract_seed(src_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, list[int], np.ndarray, np.ndarray, np.ndarray]:
+        src_hsv = cv2.cvtColor(src_bgr, cv2.COLOR_BGR2HSV)
+        sat = src_hsv[:, :, 1]
+        val = src_hsv[:, :, 2]
+        rb_gap = np.abs(src_bgr[:, :, 2].astype(np.int16) - src_bgr[:, :, 0].astype(np.int16))
+        cand = (
+            (sat < config.road_s_max)
+            & (val > config.road_v_min)
+            & (val < config.road_v_max)
+            & (texture < config.road_texture_max)
+            & (rb_gap < config.road_rb_max)
+        ).astype(np.uint8) * 255
+        if y_sky_cut > 0:
+            cand[:y_sky_cut] = 0
+
+        c_cnt, c_lbl, c_stats, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
+        k_mask = np.zeros_like(cand)
+        k_ids: list[int] = []
+        min_a = max(int(config.road_min_area), int(config.road_min_area_ratio * height * width))
+        for lbl in range(1, c_cnt):
+            lx, ly, lw, lh, area = (int(v) for v in c_stats[lbl])
+            if area < min_a:
+                continue
+            touches_bottom = ly + lh >= 0.90 * height
+            touches_side = (lx <= 2 or lx + lw >= width - 2) and ly + lh > 0.30 * height and lh > 0.12 * height
+            if touches_bottom or touches_side:
+                k_mask[c_lbl == lbl] = 255
+                k_ids.append(lbl)
+        return cand, k_mask, k_ids, sat, val, rb_gap
+
+    road_bgr = image
+    candidate, kept, kept_labels, saturation, value, red_blue_gap = _extract_seed(road_bgr)
+
+    # 傍晚冷色调/暖黄路灯偏色自适应白平衡回退：若常规中性灰种子过少，基于下方低纹理区域自动纠偏色温。
+    if not kept_labels or np.count_nonzero(kept) < int(0.035 * height * width):
+        y_bot0 = int(0.52 * height)
+        v_raw = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)[:, :, 2]
+        smooth_bottom = (
+            (texture[y_bot0:] < config.road_texture_max * 1.25)
+            & (v_raw[y_bot0:] > 32)
+            & (v_raw[y_bot0:] < 210)
         )
-        if touches_bottom or touches_side:
-            kept[labels == label] = 255
-            kept_labels.append(label)
+        if np.count_nonzero(smooth_bottom) >= int(0.03 * height * width):
+            patch_pixels = image[y_bot0:][smooth_bottom].astype(np.float32)
+            med_bgr = np.median(patch_pixels, axis=0)
+            lum = float(np.mean(med_bgr))
+            gains = np.clip(lum / np.maximum(med_bgr, 15.0), 0.50, 1.90)
+            wb_bgr = np.clip(image.astype(np.float32) * gains[None, None, :], 0, 255).astype(np.uint8)
+            cand_wb, kept_wb, labels_wb, sat_wb, val_wb, rb_wb = _extract_seed(wb_bgr)
+            if np.count_nonzero(kept_wb) > np.count_nonzero(kept):
+                road_bgr = wb_bgr
+                candidate, kept, kept_labels = cand_wb, kept_wb, labels_wb
+                saturation, value, red_blue_gap = sat_wb, val_wb, rb_wb
+                if y_sky_cut > 0:
+                    top_v_wb = float(np.median(val_wb[:y_sky_cut]))
+                    if top_v_wb < 165.0:
+                        y_sky_cut = 0
+                        candidate, kept, kept_labels, saturation, value, red_blue_gap = _extract_seed(road_bgr)
 
     if not kept_labels:
         raise LaneRegionError(
@@ -396,7 +474,7 @@ def build_road_mask(image: np.ndarray, config: LaneRegionConfig = DEFAULT_CONFIG
     if config.road_adaptive_refine:
         sample_mask = (kept > 0) & (texture < config.road_texture_max) & (saturation < config.road_s_max)
         if np.count_nonzero(sample_mask) >= 100:
-            lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+            lab = cv2.cvtColor(road_bgr, cv2.COLOR_BGR2LAB)
             a_vals = lab[:, :, 1][sample_mask].astype(np.float32)
             b_vals = lab[:, :, 2][sample_mask].astype(np.float32)
             s_vals = saturation[sample_mask].astype(np.float32)
@@ -408,6 +486,7 @@ def build_road_mask(image: np.ndarray, config: LaneRegionConfig = DEFAULT_CONFIG
             s_hi = min(85.0, max(float(config.road_s_max), float(np.percentile(s_vals, 95)) + 16.0))
             v_lo = max(20.0, min(float(config.road_v_min), float(np.percentile(v_vals, 5)) - 22.0))
             v_hi = min(220.0, max(float(config.road_v_max), float(np.percentile(v_vals, 95)) + 20.0))
+            orig_rb_gap = np.abs(image[:, :, 2].astype(np.int16) - image[:, :, 0].astype(np.int16))
             relaxed = (
                 (np.abs(lab[:, :, 1].astype(np.float32) - a_med) <= max(10.0, 3.5 * a_mad))
                 & (np.abs(lab[:, :, 2].astype(np.float32) - b_med) <= max(12.0, 3.5 * b_mad))
@@ -415,9 +494,10 @@ def build_road_mask(image: np.ndarray, config: LaneRegionConfig = DEFAULT_CONFIG
                 & (value >= v_lo)
                 & (value <= v_hi)
                 & (texture <= config.road_texture_max * 1.45)
-                & (red_blue_gap <= config.road_rb_max + 8)
+                & ((red_blue_gap <= config.road_rb_max + 8) | (orig_rb_gap <= config.road_rb_max + 8))
             ).astype(np.uint8) * 255
-            relaxed[: int(config.road_y_min_ratio * height)] = 0
+            if y_sky_cut > 0:
+                relaxed[:y_sky_cut] = 0
             relaxed = cv2.bitwise_or(relaxed, kept)
             r_count, r_labels, _ = cv2.connectedComponentsWithStats(relaxed, connectivity=8)[:3]
             seed_ids = set(np.unique(r_labels[kept > 0])) - {0}
@@ -449,6 +529,40 @@ def build_road_mask(image: np.ndarray, config: LaneRegionConfig = DEFAULT_CONFIG
         for run in _runs_1d(mask[ref_row] > 0)
         if run[1] - run[0] >= 0.03 * width
     )
+    # 斜俯视双幅兼容（如高架对向车道位于 0.75H 以上侧边出画，且远端与主幅可能呈倒 V 连通）：
+    # 若参考行仅切到一幅，向上搜索被真实高纹理/高饱和中分带持续分隔的双路面走廊。
+    if len(runs) == 1:
+        base_r0, base_r1 = runs[0]
+        orig_sat = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)[:, :, 1]
+        dual_candidates: list[tuple[int, list[tuple[int, int]]]] = []
+        for y_try in range(ref_row - 2, max(y_sky_cut, int(0.26 * height)), -2):
+            try_runs = sorted(
+                run
+                for run in _runs_1d(mask[y_try] > 0)
+                if run[1] - run[0] >= 0.10 * width
+            )
+            if len(try_runs) < 2:
+                continue
+            l_r, r_r = try_runs[0], try_runs[-1]
+            gap_w = r_r[0] - l_r[1]
+            if gap_w < max(10, int(0.035 * width)):
+                continue
+            # 若左右两段在默认 ref_row 处汇合进同一幅连续路面，说明仅是上方局部反光/遮挡孔洞，不可拆成双幅。
+            l_in_base = min(l_r[1], base_r1) - max(l_r[0], base_r0) >= 0.45 * (l_r[1] - l_r[0])
+            r_in_base = min(r_r[1], base_r1) - max(r_r[0], base_r0) >= 0.45 * (r_r[1] - r_r[0])
+            if l_in_base and r_in_base:
+                continue
+            touches_border = l_r[0] <= 5 or r_r[1] >= width - 6
+            if not touches_border:
+                continue
+            gap_tex = float(np.median(texture[y_try, l_r[1] : r_r[0]]))
+            gap_sat = float(np.median(orig_sat[y_try, l_r[1] : r_r[0]]))
+            if gap_tex >= config.road_texture_max * 0.80 or gap_sat >= 38.0:
+                dual_candidates.append((y_try, [l_r, r_r]))
+        if len(dual_candidates) >= max(6, int(0.05 * height)):
+            pick_idx = min(len(dual_candidates) - 1, max(1, len(dual_candidates) // 4))
+            ref_row, runs = dual_candidates[pick_idx]
+
     if not runs:
         raise LaneRegionError(
             "参考行未找到铺装路面；请检查相机视角、ref_row_ratio 或路面阈值"
@@ -474,16 +588,29 @@ def build_road_mask(image: np.ndarray, config: LaneRegionConfig = DEFAULT_CONFIG
             left_mask = labels == l_label
             right_mask = labels == r_label
         else:
-            # 若底部偶发粘连，按参考行两幅中点切分，避免跨幅取边。
-            split_x = int(round((runs[0][1] + runs[1][0]) * 0.5))
+            # 远端倒 V 粘连或底部粘连：逐行按路面双区间分离左右幅，单区间行按与参考行区间重叠度归属。
             left_mask = np.zeros_like(mask, dtype=bool)
             right_mask = np.zeros_like(mask, dtype=bool)
-            left_mask[:, :split_x] = mask[:, :split_x] > 0
-            right_mask[:, split_x:] = mask[:, split_x:] > 0
+            l_ref0, l_ref1 = runs[0]
+            r_ref0, r_ref1 = runs[1]
+            split_x = int(round((l_ref1 + r_ref0) * 0.5))
+            for y_row in range(y_sky_cut, height):
+                r_list = [r for r in _runs_1d(mask[y_row] > 0) if r[1] - r[0] >= 0.03 * width]
+                if len(r_list) >= 2:
+                    left_mask[y_row, r_list[0][0] : r_list[0][1] + 1] = True
+                    right_mask[y_row, r_list[-1][0] : r_list[-1][1] + 1] = True
+                elif len(r_list) == 1:
+                    r0, r1 = r_list[0]
+                    ov_l = max(0, min(r1, l_ref1) - max(r0, l_ref0))
+                    ov_r = max(0, min(r1, r_ref1) - max(r0, r_ref0))
+                    if ov_l >= ov_r and r0 < split_x:
+                        left_mask[y_row, r0 : r1 + 1] = True
+                    else:
+                        right_mask[y_row, r0 : r1 + 1] = True
 
     edge_left: list[tuple[int, int]] = []
     edge_right: list[tuple[int, int]] = []
-    for y in range(int(config.road_y_min_ratio * height), height):
+    for y in range(y_sky_cut, height):
         lxs = np.flatnonzero(left_mask[y])
         if lxs.size:
             edge_left.append((int(lxs[0]), y))
@@ -527,12 +654,18 @@ def filter_markings(
     filtered = np.zeros_like(raw)
     components: list[MarkingComponent] = []
 
+    road_reaches_top = bool(road_mask.mask[: max(4, int(0.05 * height))].any())
+    if road_reaches_top:
+        area_scale = min(1.0, (width / float(config.reference_width)) ** 2)
+        min_mark_area = max(16, int(round(config.marking_min_area * area_scale)))
+    else:
+        min_mark_area = int(config.marking_min_area)
     for label in range(1, count):
         area = int(stats[label, cv2.CC_STAT_AREA])
-        if area < config.marking_min_area:
+        if area < min_mark_area:
             continue
         x, y, w, h = (int(v) for v in stats[label, :4])
-        if y + h < config.road_y_min_ratio * height:
+        if not road_reaches_top and y + h < config.road_y_min_ratio * height:
             continue
 
         ys, xs = np.where(labels == label)
@@ -1044,23 +1177,24 @@ def polar_clusters(
     return peaks
 
 
-def compute_occupancy(
+def _compute_occupancy_stats(
     theta: float,
     vp: tuple[float, float],
     marking_mask: np.ndarray,
     road_mask: np.ndarray,
     y_top: int,
     config: LaneRegionConfig = DEFAULT_CONFIG,
-) -> tuple[float, int]:
-    """沿射线统计标线占空比：实线高、虚线低、路侧立柱等短块很低。"""
+) -> tuple[float, int, float]:
+    """沿射线统计标线总占空比与最长连续实线段占比（区分真连续实线与高占空比多段虚线）。"""
     height, width = marking_mask.shape[:2]
     marking_dilated = cv2.dilate(
         marking_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
     )
     road_dilated = cv2.dilate(road_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
-    half_width = max(1, int(config.occupancy_halfwidth))
-    valid = 0
-    hits = 0
+    base_half = max(1, int(config.occupancy_halfwidth))
+    cos_t = max(0.32, abs(math.cos(math.radians(theta))))
+    half_width = max(base_half, int(round(base_half / cos_t)))
+    hit_seq: list[int] = []
     for y in range(max(0, y_top), height, max(1, int(config.occupancy_sample_step))):
         x = int(round(_ray_x(vp, theta, y)))
         if x < 0 or x >= width:
@@ -1071,12 +1205,41 @@ def compute_occupancy(
         y1 = min(height, y + 2)
         if not road_dilated[y0:y1, x0:x1].any():
             continue
-        valid += 1
-        if marking_dilated[y0:y1, x0:x1].any():
-            hits += 1
+        hit_seq.append(1 if marking_dilated[y0:y1, x0:x1].any() else 0)
+    valid = len(hit_seq)
     if valid < 5:
-        return 0.0, valid
-    return hits / valid, valid
+        return 0.0, valid, 0.0
+    hits = sum(hit_seq)
+    # 仅修补单个孤立采样漏点（细微裂缝），避免把小分辨率远端虚线段桥接成假实线。
+    bridged = list(hit_seq)
+    for idx in range(1, valid - 1):
+        if bridged[idx] == 0 and bridged[idx - 1] == 1 and bridged[idx + 1] == 1:
+            bridged[idx] = 1
+    max_run = 0
+    cur_run = 0
+    for val in bridged:
+        if val:
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 0
+    return hits / valid, valid, max_run / valid
+
+
+def compute_occupancy(
+    theta: float,
+    vp: tuple[float, float],
+    marking_mask: np.ndarray,
+    road_mask: np.ndarray,
+    y_top: int,
+    config: LaneRegionConfig = DEFAULT_CONFIG,
+) -> tuple[float, int]:
+    """沿射线统计标线占空比：实线高、虚线低、路侧立柱等短块很低。"""
+    occ, valid, _ = _compute_occupancy_stats(
+        theta, vp, marking_mask, road_mask, y_top, config
+    )
+    return occ, valid
 
 
 def assign_peaks_to_carriageways(
@@ -1098,21 +1261,39 @@ def assign_peaks_to_carriageways(
         sides = {"left": [], "right": []}
 
     for peak in peaks:
+        x_top_ray = _ray_x(vp, peak.theta, max(0, y_top))
         if single_mode:
-            if single_run[0] - tolerance <= peak.x_ref <= single_run[1] + tolerance:
+            in_ref = single_run[0] - tolerance <= peak.x_ref <= single_run[1] + tolerance
+            exits_side_in_road = (
+                (peak.x_ref < single_run[0] and single_run[0] <= x_top_ray <= single_run[1])
+                or (peak.x_ref > single_run[1] and single_run[0] <= x_top_ray <= single_run[1])
+            )
+            if in_ref or exits_side_in_road:
                 side = "single"
             else:
                 continue
-        elif left_run[0] - tolerance <= peak.x_ref <= left_run[1] + tolerance:
-            side = "left"
-        elif right_run[0] - tolerance <= peak.x_ref <= right_run[1] + tolerance:
-            side = "right"
         else:
-            continue
-        occupancy, valid = compute_occupancy(
+            split_mid = 0.5 * (left_run[1] + right_run[0])
+            split_theta = _polar_angle((split_mid, float(road_mask.ref_row)), vp)
+            width_img = marking_mask.shape[1]
+            if (
+                left_run[0] - tolerance <= peak.x_ref <= left_run[1] + tolerance
+                or (peak.x_ref < left_run[0] - tolerance and peak.theta < split_theta and 0.0 <= x_top_ray < width_img)
+            ):
+                side = "left"
+            elif (
+                right_run[0] - tolerance <= peak.x_ref <= right_run[1] + tolerance
+                or (peak.x_ref > right_run[1] + tolerance and peak.theta > split_theta and 0.0 <= x_top_ray < width_img)
+            ):
+                side = "right"
+            else:
+                continue
+        occupancy, valid, max_run_ratio = _compute_occupancy_stats(
             peak.theta, vp, marking_mask, road_mask.mask, y_top, config
         )
-        is_solid = occupancy >= config.solid_occupancy_min
+        is_solid = occupancy >= config.solid_occupancy_min and (
+            occupancy >= 0.72 or max_run_ratio >= 0.40
+        )
         sides[side].append(
             PolarPeak(
                 theta=peak.theta,
@@ -1137,6 +1318,25 @@ def select_core_boundaries(
 ) -> dict[str, dict[str, Any]]:
     """选出主边界：双幅为每幅内外实线；单幅为最左与最右连续实线。"""
     selected: dict[str, dict[str, Any]] = {}
+    def _dedup_dividers(
+        dividers: list[PolarPeak], left_x: float, right_x: float
+    ) -> list[PolarPeak]:
+        """剔除车道中间偶发沥青修补缝/裂缝产生的过密伪分隔峰。"""
+        if len(dividers) < 2:
+            return dividers
+        ordered = sorted(dividers, key=lambda item: item.x_ref)
+        xs = [left_x] + [p.x_ref for p in ordered] + [right_x]
+        est_step = float(np.median(np.diff(xs)))
+        min_gap = 0.58 * est_step
+        kept_divs: list[PolarPeak] = []
+        for p in ordered:
+            if kept_divs and (p.x_ref - kept_divs[-1].x_ref) < min_gap:
+                if p.weight * max(0.1, p.occupancy) > kept_divs[-1].weight * max(0.1, kept_divs[-1].occupancy):
+                    kept_divs[-1] = p
+            else:
+                kept_divs.append(p)
+        return kept_divs
+
     for side, peaks in side_peaks.items():
         if not peaks:
             if side == "single":
@@ -1144,23 +1344,87 @@ def select_core_boundaries(
             else:
                 selected[side] = {"inner": None, "outer": None, "dividers": []}
             continue
+        def _peak_is_solid(p: PolarPeak) -> bool:
+            return p.is_solid or (p.valid_y_count == 0 and p.occupancy >= config.solid_occupancy_min)
+
         minimum_separation = config.min_boundary_separation_ratio * run_width.get(side, 100)
-        solid = [peak for peak in peaks if peak.occupancy >= config.solid_occupancy_min]
+        solid = [peak for peak in peaks if _peak_is_solid(peak)]
         dashed = [peak for peak in peaks if peak.occupancy >= config.dashed_occupancy_min]
 
         if side == "single":
             pool = solid or dashed or peaks
-            left_outer = min(pool, key=lambda item: item.x_ref)
-            right_pool = [
-                peak for peak in pool if peak.x_ref >= left_outer.x_ref + minimum_separation
-            ]
-            if not right_pool:
+            if len(solid) >= 2 and len(dashed) >= 2:
+                d_span = max(p.x_ref for p in dashed) - min(p.x_ref for p in dashed)
+                s_span = max(p.x_ref for p in solid) - min(p.x_ref for p in solid)
+                if d_span > 1e-3 and s_span < 0.45 * d_span:
+                    pool = dashed
+
+            run_w_single = run_width.get("single", 1000)
+            in_run_dashed = sorted(
+                [
+                    p
+                    for p in dashed
+                    if not _peak_is_solid(p)
+                    and -config.peak_assign_tolerance_px <= p.x_ref <= run_w_single + config.peak_assign_tolerance_px
+                ],
+                key=lambda item: item.x_ref,
+            )
+            only_dashed = in_run_dashed if len(in_run_dashed) >= 2 else sorted(
+                [p for p in dashed if not _peak_is_solid(p)], key=lambda item: item.x_ref
+            )
+            if len(only_dashed) >= 2:
+                lane_step = float(np.median(np.diff([p.x_ref for p in only_dashed])))
+                d_min, d_max = only_dashed[0], only_dashed[-1]
+                # 从最外侧车道虚线向外行走，遇到的第一条连续实线即为车行道边缘线（避免跨过路缘抓住护栏/挡墙顶线）。
+                left_solids = [p for p in solid if p.x_ref <= d_min.x_ref - 0.45 * lane_step]
+                right_solids = [p for p in solid if p.x_ref >= d_max.x_ref + 0.45 * lane_step]
+                if left_solids:
+                    left_outer = max(left_solids, key=lambda p: p.x_ref)
+                else:
+                    left_cands = [
+                        p
+                        for p in pool
+                        if d_min.x_ref - 1.65 * lane_step <= p.x_ref <= d_min.x_ref - 0.45 * lane_step
+                    ]
+                    left_outer = (
+                        min(left_cands, key=lambda p: abs((d_min.x_ref - p.x_ref) - lane_step))
+                        if left_cands
+                        else min(pool, key=lambda item: item.x_ref)
+                    )
                 right_pool = [
+                    peak for peak in pool if peak.x_ref >= left_outer.x_ref + minimum_separation
+                ] or [
                     peak for peak in peaks if peak.x_ref >= left_outer.x_ref + minimum_separation
                 ]
-            if not right_pool:
-                raise LaneRegionError("单幅模式未能找到左右两条主边界，请检查顶帽/消失点参数")
-            right_outer = max(right_pool, key=lambda item: item.x_ref)
+                if not right_pool:
+                    raise LaneRegionError("单幅模式未能找到左右两条主边界，请检查顶帽/消失点参数")
+                right_solids_valid = [p for p in right_solids if p.x_ref >= left_outer.x_ref + minimum_separation]
+                if right_solids_valid:
+                    right_outer = min(right_solids_valid, key=lambda p: p.x_ref)
+                else:
+                    right_cands = [
+                        p
+                        for p in right_pool
+                        if d_max.x_ref + 0.45 * lane_step <= p.x_ref <= d_max.x_ref + 1.65 * lane_step
+                    ]
+                    right_outer = (
+                        min(right_cands, key=lambda p: abs((p.x_ref - d_max.x_ref) - lane_step))
+                        if right_cands
+                        else max(right_pool, key=lambda item: item.x_ref)
+                    )
+            else:
+                left_outer = min(pool, key=lambda item: item.x_ref)
+                right_pool = [
+                    peak for peak in pool if peak.x_ref >= left_outer.x_ref + minimum_separation
+                ]
+                if not right_pool:
+                    right_pool = [
+                        peak for peak in peaks if peak.x_ref >= left_outer.x_ref + minimum_separation
+                    ]
+                if not right_pool:
+                    raise LaneRegionError("单幅模式未能找到左右两条主边界，请检查顶帽/消失点参数")
+                right_outer = max(right_pool, key=lambda item: item.x_ref)
+
             interior = [
                 peak
                 for peak in peaks
@@ -1170,6 +1434,7 @@ def select_core_boundaries(
                 and peak.occupancy >= config.dashed_occupancy_min
             ]
             interior.sort(key=lambda item: item.x_ref)
+            interior = _dedup_dividers(interior, left_outer.x_ref, right_outer.x_ref)
             selected[side] = {
                 "left_outer": left_outer,
                 "right_outer": right_outer,
@@ -1179,7 +1444,21 @@ def select_core_boundaries(
 
         if side == "left":
             inner_pool = solid or dashed or peaks
+            if dashed and inner_pool is solid:
+                max_dashed_x = max(p.x_ref for p in dashed)
+                if max(p.x_ref for p in solid) < max_dashed_x - 0.5 * minimum_separation:
+                    inner_pool = dashed
             inner = max(inner_pool, key=lambda item: item.x_ref)
+            # 若中分带混凝土路缘石产生双平行亮边，且两者间无虚线而外侧仍有车道峰，取靠行车道一侧的实线作内边界。
+            near_inner_solids = [
+                p
+                for p in solid
+                if 0 < inner.x_ref - p.x_ref <= 1.85 * minimum_separation
+                and not any(p.x_ref < d.x_ref < inner.x_ref and not _peak_is_solid(d) for d in dashed)
+                and any(other.x_ref <= p.x_ref - minimum_separation for other in peaks)
+            ]
+            if near_inner_solids:
+                inner = min(near_inner_solids, key=lambda item: item.x_ref)
             outer_pool = [
                 peak
                 for peak in peaks
@@ -1188,7 +1467,20 @@ def select_core_boundaries(
             outer_pool.sort(key=lambda item: item.x_ref)
         else:
             inner_pool = solid or dashed or peaks
+            if dashed and inner_pool is solid:
+                min_dashed_x = min(p.x_ref for p in dashed)
+                if min(p.x_ref for p in solid) > min_dashed_x + 0.5 * minimum_separation:
+                    inner_pool = dashed
             inner = min(inner_pool, key=lambda item: item.x_ref)
+            near_inner_solids = [
+                p
+                for p in solid
+                if 0 < p.x_ref - inner.x_ref <= 1.85 * minimum_separation
+                and not any(inner.x_ref < d.x_ref < p.x_ref and not _peak_is_solid(d) for d in dashed)
+                and any(other.x_ref >= p.x_ref + minimum_separation for other in peaks)
+            ]
+            if near_inner_solids:
+                inner = max(near_inner_solids, key=lambda item: item.x_ref)
             outer_pool = [
                 peak
                 for peak in peaks
@@ -1196,18 +1488,64 @@ def select_core_boundaries(
             ]
             outer_pool.sort(key=lambda item: -item.x_ref)
 
-        outer = next(
-            (peak for peak in outer_pool if peak.occupancy >= config.solid_occupancy_min),
-            None,
-        )
+        # 若内边界与外侧之间存在虚线分隔线，从最外侧虚线向外遇到的第一条实线即为车行道外边缘线
+        # （防止高架桥防撞护栏亮边排在真正外实线外侧时被误选为 outer，吞掉应急车道）。
+        outer_dashed_only = [
+            p for p in outer_pool if p.occupancy >= config.dashed_occupancy_min and not _peak_is_solid(p)
+        ]
+        outer: PolarPeak | None = None
+        if outer_dashed_only:
+            if side == "left":
+                d_edge = min(outer_dashed_only, key=lambda p: p.x_ref)
+                step_est = (inner.x_ref - d_edge.x_ref) / max(1, len(outer_dashed_only))
+                cands_solid = [
+                    p for p in outer_pool if _peak_is_solid(p) and p.x_ref <= d_edge.x_ref - 0.45 * step_est
+                ]
+                if cands_solid:
+                    outer = max(cands_solid, key=lambda p: p.x_ref)
+            else:
+                d_edge = max(outer_dashed_only, key=lambda p: p.x_ref)
+                step_est = (d_edge.x_ref - inner.x_ref) / max(1, len(outer_dashed_only))
+                cands_solid = [
+                    p for p in outer_pool if _peak_is_solid(p) and p.x_ref >= d_edge.x_ref + 0.45 * step_est
+                ]
+                if cands_solid:
+                    outer = min(cands_solid, key=lambda p: p.x_ref)
         if outer is None:
             outer = next(
-                (peak for peak in outer_pool if peak.occupancy >= config.dashed_occupancy_min),
+                (peak for peak in outer_pool if _peak_is_solid(peak)),
                 None,
             )
-        if outer is None and outer_pool:
-            outer = outer_pool[0]
+        infer_outer = False
         if outer is None:
+            dashed_outer = [
+                peak for peak in outer_pool if peak.occupancy >= config.dashed_occupancy_min
+            ]
+            if len(dashed_outer) == 1:
+                step1 = abs(dashed_outer[0].x_ref - inner.x_ref)
+                extra_div = [
+                    peak
+                    for peak in outer_pool
+                    if peak not in dashed_outer
+                    and peak.occupancy >= 0.08
+                    and 1.65 * step1 <= abs(peak.x_ref - inner.x_ref) <= 2.35 * step1
+                ]
+                if extra_div:
+                    dashed_outer.append(max(extra_div, key=lambda p: p.weight * p.occupancy))
+            if dashed_outer:
+                # 外侧未检出实线但有车道虚线（如下沉式挡墙路或外实线磨损）：所有虚线均保留为分隔线，外边界由车道等间距/路缘推断。
+                infer_outer = True
+                interior = sorted(dashed_outer, key=lambda item: item.x_ref)
+                selected[side] = {
+                    "inner": inner,
+                    "outer": None,
+                    "dividers": interior,
+                    "infer_outer": True,
+                }
+                continue
+            if outer_pool:
+                outer = outer_pool[0]
+        if outer is None and not infer_outer:
             raise LaneRegionError(f"{side} 幅没有找到外侧主边界，请检查顶帽/消失点参数")
 
         if side == "left":
@@ -1227,7 +1565,10 @@ def select_core_boundaries(
                 and peak.occupancy >= config.dashed_occupancy_min
             ]
         interior.sort(key=lambda item: item.x_ref)
-        selected[side] = {"inner": inner, "outer": outer, "dividers": interior}
+        l_x = min(inner.x_ref, outer.x_ref)
+        r_x = max(inner.x_ref, outer.x_ref)
+        interior = _dedup_dividers(interior, l_x, r_x)
+        selected[side] = {"inner": inner, "outer": outer, "dividers": interior, "infer_outer": False}
     return selected
 
 
@@ -1387,13 +1728,15 @@ def _measure_projective_shoulder_ratio(
     inner_boundary: Boundary,
     y_top: int,
     lane_count: int = 2,
+    allowed_mask: np.ndarray | None = None,
 ) -> float | None:
-    """从外侧实线逐像素向外扫描真实沥青-草地/护栏交界，避免 9×9 纹理滤波吞掉路肩边缘。"""
+    """从外侧实线逐像素向外扫描真实沥青-草地/路缘交界，避免 9×9 纹理滤波吞掉路肩边缘。"""
     height, width = image.shape[:2]
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     step = -1 if side == "left" else 1
-    y_start = max(y_top, int(round(0.30 * height)))
+    y_start = max(y_top, 16 if y_top <= 16 else int(round(0.30 * height)))
     betas: list[float] = []
 
     for y in range(y_start, height - 6, 3):
@@ -1402,21 +1745,23 @@ def _measure_projective_shoulder_ratio(
         wm = (xi - xo) if side == "left" else (xo - xi)
         if wm < 36.0:
             continue
+        lane_w = wm / max(1, lane_count)
         if side == "left":
-            rx0 = max(0, int(round(xo + 0.12 * wm)))
-            rx1 = min(width, int(round(xo + 0.40 * wm)))
+            rx0 = max(0, int(round(xo + 0.20 * lane_w)))
+            rx1 = min(width, int(round(xo + 0.85 * lane_w)))
         else:
-            rx0 = max(0, int(round(xo - 0.40 * wm)))
-            rx1 = min(width, int(round(xo - 0.12 * wm)))
+            rx0 = max(0, int(round(xo - 0.85 * lane_w)))
+            rx1 = min(width, int(round(xo - 0.20 * lane_w)))
         if rx1 - rx0 < 5:
             continue
 
         ref_s = float(np.median(hsv[y, rx0:rx1, 1]))
         ref_v = float(np.median(hsv[y, rx0:rx1, 2]))
+        ref_g = float(np.median(gray[y, rx0:rx1]))
         ref_a = float(np.median(lab[y, rx0:rx1, 1]))
         ref_b = float(np.median(lab[y, rx0:rx1, 2]))
 
-        start_off = max(4, int(round(0.045 * wm)))
+        start_off = max(5, int(round(0.12 * lane_w)))
         max_lane_ratio = 1.45 / max(1, lane_count)
         max_off = max(start_off + 4, int(round(min(0.95, max_lane_ratio) * wm)))
         x0 = int(round(xo + step * start_off))
@@ -1424,15 +1769,18 @@ def _measure_projective_shoulder_ratio(
             continue
 
         def is_non_asphalt(px: int) -> bool:
+            if allowed_mask is not None and allowed_mask[y, px] == 0:
+                return True
             sv = float(hsv[y, px, 1])
             vv = float(hsv[y, px, 2])
+            gv = float(gray[y, px])
             da = abs(float(lab[y, px, 1]) - ref_a)
             db = abs(float(lab[y, px, 2]) - ref_b)
             if sv > max(48.0, ref_s + 26.0) or (da + db) > 20.0:
                 return True
-            if vv < max(40.0, ref_v * 0.46):
+            if vv < max(40.0, ref_v * 0.48) or gv < max(35.0, ref_g * 0.48):
                 return True
-            if vv > min(242.0, ref_v * 1.60) and sv < 35.0:
+            if gv > min(240.0, max(ref_g + 32.0, ref_g * 1.38)):
                 return True
             return False
 
@@ -1472,12 +1820,19 @@ def fit_pavement_edge(
     image: np.ndarray | None = None,
     lane_count: int = 2,
     max_shoulder_width_px: float | None = None,
+    allowed_mask: np.ndarray | None = None,
 ) -> Boundary:
     """拟合路基面外侧边界（优先使用逐像素外扫 + 透视横断面比例一致性约束）。"""
     height, width = image_shape
     if image is not None and outer_boundary is not None and inner_boundary is not None:
         beta = _measure_projective_shoulder_ratio(
-            image, side, outer_boundary, inner_boundary, y_top, lane_count=lane_count
+            image,
+            side,
+            outer_boundary,
+            inner_boundary,
+            y_top,
+            lane_count=lane_count,
+            allowed_mask=allowed_mask,
         )
         if beta is not None:
             coefs = _combine_boundary_polynomials(outer_boundary, inner_boundary, beta)
@@ -1764,9 +2119,9 @@ def build_extended_region_polygons(
     if has_dual:
         specs = (
             ("left_main_road", "left", "main_road", "left_outer", "left_inner", True),
-            ("left_emergency_lane", "left", "emergency_lane", "pavement_left", "left_outer", True),
+            ("left_emergency_lane", "left", "emergency_lane", "pavement_left", "left_outer", False),
             ("right_main_road", "right", "main_road", "right_inner", "right_outer", True),
-            ("right_emergency_lane", "right", "emergency_lane", "right_outer", "pavement_right", True),
+            ("right_emergency_lane", "right", "emergency_lane", "right_outer", "pavement_right", False),
         )
     else:
         specs = (
@@ -1798,7 +2153,7 @@ def build_extended_region_polygons(
                 bottom_width = clipped_right - clipped_left
 
         if len(left_points) < 2:
-            if required:
+            if required and not has_dual:
                 raise LaneRegionError(f"远景扩展后的区域 {key} 为空")
             continue
         polygon = np.asarray(left_points + right_points[::-1], dtype=np.float32)
@@ -1810,8 +2165,29 @@ def build_extended_region_polygons(
         effective_mask[:y_eff] = 0
         area = int(np.count_nonzero(mask))
         effective_area = int(np.count_nonzero(effective_mask))
-        if not required and effective_area < int(0.002 * height * width):
+        if has_dual and kind == "main_road" and effective_area == 0 and area >= int(0.005 * height * width):
+            effective_area = area
+        if not required and effective_area < int(0.012 * height * width):
             continue
+        if not required and kind == "emergency_lane":
+            ys_active = np.flatnonzero(mask.any(axis=1))
+            if ys_active.size > 0:
+                y_m = float(np.median(ys_active))
+                w_em = abs(
+                    far.extended_x(right_name, y_m, boundaries)
+                    - far.extended_x(left_name, y_m, boundaries)
+                )
+                if has_dual:
+                    m_l, m_r = ("left_outer", "left_inner") if side == "left" else ("right_inner", "right_outer")
+                    n_l = max(1, int(lane_counts.get(side, 2)))
+                else:
+                    m_l, m_r = ("left_outer", "right_outer")
+                    n_l = max(1, int(lane_counts.get("single", 2)))
+                w_single = abs(
+                    far.extended_x(m_r, y_m, boundaries) - far.extended_x(m_l, y_m, boundaries)
+                ) / float(n_l)
+                if w_single > 5.0 and w_em < 0.32 * w_single:
+                    continue
         effective_width = max(
             0.0,
             far.extended_x(right_name, float(y_eff), boundaries)
@@ -1842,9 +2218,11 @@ def build_extended_region_polygons(
             far_top_y=int(far.y_far_top),
         )
         if area <= 0 or effective_area <= 0:
-            if required:
+            if required and not has_dual:
                 raise LaneRegionError(f"区域 {key} 的面积为 0，请检查远景扩展与裁剪")
             regions.pop(key, None)
+    if not any(region.kind == "main_road" for region in regions.values()):
+        raise LaneRegionError("远景扩展后没有有效主行车道区域，请检查边界拟合与裁剪")
     return regions
 
 
@@ -1862,8 +2240,8 @@ def detect_lane_regions(
     height, width = image.shape[:2]
     config.validate()
 
-    enhancement = enhance_markings(image, config)
     road_mask = build_road_mask(image, config)
+    enhancement = enhance_markings(image, config, road_mask=road_mask)
     markings = filter_markings(image, enhancement, road_mask, config)
     segments = detect_segments(image, markings, road_mask, config)
     vp_result = ransac_vanishing_point(segments, (height, width), config)
@@ -1872,8 +2250,13 @@ def detect_lane_regions(
     if config.use_guardrail_segments:
         guardrails = detect_guardrail_segments(image, road_mask, vp_result.point, config)
         if len(guardrails) >= 3:
-            vp_segments = list(segments) + guardrails
-            vp_result = ransac_vanishing_point(vp_segments, (height, width), config)
+            cand_segments = list(segments) + guardrails
+            cand_vp = ransac_vanishing_point(cand_segments, (height, width), config)
+            orig_mark_inliers = len(vp_result.inlier_indices)
+            cand_mark_inliers = sum(1 for idx in cand_vp.inlier_indices if idx < len(segments))
+            if cand_mark_inliers >= max(2, orig_mark_inliers - 1):
+                vp_segments = cand_segments
+                vp_result = cand_vp
 
     vp = vp_result.point
     # 远景扩展前先用旧比例得到一个临时锚点，只用于第 4 步占用率和近景边界拟合；
@@ -1881,6 +2264,13 @@ def detect_lane_regions(
     y_probe = int(round(vp[1] + max(config.min_top_margin_px, config.top_margin_ratio * height)))
     y_probe = min(y_probe, int(vp[1] + config.max_top_margin_ratio * height))
     y_probe = max(int(vp[1]) + 5, min(height - 20, y_probe))
+    y_probe = max(8, min(height - 20, y_probe))
+
+    allowed_buf_k = _scaled_odd(25, width, config.reference_width)
+    road_allowed_mask = cv2.dilate(
+        road_mask.mask,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (allowed_buf_k, allowed_buf_k)),
+    )
 
     peaks = polar_clusters(markings.components, vp, road_mask.ref_row, config)
     side_peaks = assign_peaks_to_carriageways(
@@ -1891,22 +2281,218 @@ def detect_lane_regions(
         assigned_peaks = sorted(side_peaks["single"], key=lambda item: item.theta)
         only_run = road_mask.runs_at_ref[0]
         run_width = {"single": only_run[1] - only_run[0]}
+        selected = select_core_boundaries(side_peaks, run_width, config)
     else:
         assigned_peaks = sorted(
             side_peaks["left"] + side_peaks["right"], key=lambda item: item.theta
         )
         left_run, right_run = road_mask.runs_at_ref[0], road_mask.runs_at_ref[-1]
         run_width = {"left": left_run[1] - left_run[0], "right": right_run[1] - right_run[0]}
-    selected = select_core_boundaries(side_peaks, run_width, config)
+        selected = {}
+        side_errors: dict[str, LaneRegionError] = {}
+        for side_key in ("left", "right"):
+            try:
+                sub = select_core_boundaries({side_key: side_peaks[side_key]}, run_width, config)[side_key]
+                if sub["inner"] is None or (sub["outer"] is None and not sub.get("infer_outer")):
+                    raise LaneRegionError(f"{side_key} 幅主边界缺失")
+                selected[side_key] = sub
+            except LaneRegionError as exc:
+                side_errors[side_key] = exc
+        if not selected:
+            first_err = side_errors.get("left") or side_errors.get("right")
+            raise first_err if first_err is not None else LaneRegionError("双幅主边界缺失")
+
+    def _fit_dual_side(
+        side: str, core: dict[str, Any]
+    ) -> tuple[Boundary, Boundary, list[Boundary], bool]:
+        """拟合单侧（left/right）的内外主边界与分隔线；返回 (inner, outer, dividers, lock_shoulder)。"""
+        inner = core["inner"]
+        assert isinstance(inner, PolarPeak)
+        inner_b = fit_boundary(
+            inner, markings.components, vp, y_probe, f"{side}_inner", "inner", height, config
+        )
+        dividers_peaks: list[PolarPeak] = list(core["dividers"])
+        div_bs = [
+            fit_boundary(
+                divider,
+                markings.components,
+                vp,
+                y_probe,
+                f"{side}_divider_{idx + 1}",
+                "divider",
+                height,
+                config,
+            )
+            for idx, divider in enumerate(dividers_peaks)
+        ]
+        if not core.get("infer_outer"):
+            outer = core["outer"]
+            assert isinstance(outer, PolarPeak)
+            outer_b = fit_boundary(
+                outer, markings.components, vp, y_probe, f"{side}_outer", "outer", height, config
+            )
+            return inner_b, outer_b, div_bs, False
+
+        # 无外侧实线：按已检出车道分隔线间距检查外侧是否存在完整行车道（如下沉式挡墙路）。
+        if not div_bs:
+            raise LaneRegionError(f"{side} 幅缺少可推断外边界的车道分隔线")
+        d_out_b = div_bs[0] if side == "left" else div_bs[-1]
+        k = len(div_bs)
+        step_dir = -1.0 if side == "left" else 1.0
+        hits_lane = 0
+        total_lane = 0
+        for y_chk in range(max(y_probe, 16), height - 10, 6):
+            wm_y = abs(inner_b.x_at(float(y_chk)) - d_out_b.x_at(float(y_chk)))
+            lw_y = wm_y / max(1, k)
+            if lw_y < 6.0:
+                continue
+            xm = int(round(d_out_b.x_at(float(y_chk)) + step_dir * 0.55 * lw_y))
+            if 4 <= xm < width - 4:
+                total_lane += 1
+                if road_allowed_mask[y_chk, xm] > 0:
+                    hits_lane += 1
+        has_outer_lane = (total_lane == 0) or (hits_lane / float(total_lane) >= 0.55)
+        if has_outer_lane:
+            outer_coefs = _combine_boundary_polynomials(d_out_b, inner_b, 1.0 / max(1, k))
+            y_mid = 0.5 * (y_probe + height - 1)
+            x_mid = sum(c * (y_mid**p) for p, c in enumerate(outer_coefs))
+            outer_b = Boundary(
+                name=f"{side}_outer",
+                side=side,
+                kind="outer",
+                theta=_polar_angle((float(x_mid), float(y_mid)), vp),
+                occupancy=0.0,
+                coefficients=outer_coefs,
+                is_solid=True,
+                support_labels=(),
+                corrected=len(outer_coefs) > 2,
+            )
+            # 复核外推 1 车道位置是否实质是一条严重磨损的车道虚线（且其外侧仍有 1 条完整铺装行车道直抵挡墙）。
+            ridge_seq: list[int] = []
+            next_hits = 0
+            next_total = 0
+            for y_chk in range(max(y_probe, 20), height - 15, 4):
+                wm_y = abs(inner_b.x_at(float(y_chk)) - d_out_b.x_at(float(y_chk)))
+                lw_y = wm_y / max(1, k)
+                if lw_y < 6.0:
+                    continue
+                xc = int(round(outer_b.x_at(float(y_chk))))
+                if 6 <= xc < width - 6:
+                    patch_th = int(enhancement.tophat[y_chk, xc - 5 : xc + 6].max())
+                    ridge_seq.append(1 if patch_th >= 8 else 0)
+                xm2 = int(round(outer_b.x_at(float(y_chk)) + step_dir * 0.55 * lw_y))
+                if 6 <= xm2 < width - 6:
+                    next_total += 1
+                    if road_mask.mask[y_chk, xm2] > 0:
+                        next_hits += 1
+            ridge_ratio = (sum(ridge_seq) / float(len(ridge_seq))) if len(ridge_seq) >= 12 else 0.0
+            dash_runs = len(_runs_1d(np.asarray(ridge_seq, dtype=bool))) if ridge_seq else 0
+            next_lane_ok = next_total >= 8 and (next_hits / float(next_total)) >= 0.65
+            if 0.14 <= ridge_ratio <= 0.62 and dash_runs >= 2 and next_lane_ok:
+                worn_div = Boundary(
+                    name=f"{side}_divider_{len(div_bs) + 1}",
+                    side=side,
+                    kind="divider",
+                    theta=outer_b.theta,
+                    occupancy=ridge_ratio,
+                    coefficients=outer_coefs,
+                    is_solid=False,
+                    support_labels=(),
+                    corrected=outer_b.corrected,
+                )
+                if side == "left":
+                    div_bs = [worn_div] + div_bs
+                    div_bs = [
+                        Boundary(
+                            name=f"{side}_divider_{idx + 1}",
+                            side=side,
+                            kind="divider",
+                            theta=b.theta,
+                            occupancy=b.occupancy,
+                            coefficients=b.coefficients,
+                            is_solid=b.is_solid,
+                            support_labels=b.support_labels,
+                            far_residual_px=b.far_residual_px,
+                            corrected=b.corrected,
+                        )
+                        for idx, b in enumerate(div_bs)
+                    ]
+                else:
+                    div_bs.append(worn_div)
+                outer2_coefs = _combine_boundary_polynomials(d_out_b, inner_b, 2.0 / max(1, k))
+                x_mid2 = sum(c * (y_mid**p) for p, c in enumerate(outer2_coefs))
+                outer_b = Boundary(
+                    name=f"{side}_outer",
+                    side=side,
+                    kind="outer",
+                    theta=_polar_angle((float(x_mid2), float(y_mid)), vp),
+                    occupancy=0.0,
+                    coefficients=outer2_coefs,
+                    is_solid=True,
+                    support_labels=(),
+                    corrected=len(outer2_coefs) > 2,
+                )
+            return inner_b, outer_b, div_bs, True
+
+        # 外侧已无完整车道：最外侧虚线实质是褪色/低占空比的外边缘实线。
+        promoted = Boundary(
+            name=f"{side}_outer",
+            side=side,
+            kind="outer",
+            theta=d_out_b.theta,
+            occupancy=d_out_b.occupancy,
+            coefficients=d_out_b.coefficients,
+            is_solid=d_out_b.is_solid,
+            support_labels=d_out_b.support_labels,
+            far_residual_px=d_out_b.far_residual_px,
+            corrected=d_out_b.corrected,
+        )
+        remaining = div_bs[1:] if side == "left" else div_bs[:-1]
+        renamed = [
+            Boundary(
+                name=f"{side}_divider_{idx + 1}",
+                side=side,
+                kind="divider",
+                theta=b.theta,
+                occupancy=b.occupancy,
+                coefficients=b.coefficients,
+                is_solid=b.is_solid,
+                support_labels=b.support_labels,
+                far_residual_px=b.far_residual_px,
+                corrected=b.corrected,
+            )
+            for idx, b in enumerate(remaining)
+        ]
+        return inner_b, promoted, renamed, False
 
     boundaries: dict[str, Boundary] = {}
     lane_counts: dict[str, int] = {}
+    lock_left_shoulder = False
+    lock_right_shoulder = False
+
     if single_mode:
         core = selected["single"]
         left_outer = core["left_outer"]
         right_outer = core["right_outer"]
         if left_outer is None or right_outer is None:
             raise LaneRegionError("单幅主边界缺失")
+        # 若单幅外侧之外仍检出对向车道的连续实线或多条虚线峰，说明该侧紧邻中央隔离带而非路侧路肩，锁定零应急车道。
+        beyond_left = [
+            p
+            for p in assigned_peaks
+            if p.x_ref < left_outer.x_ref - 0.35 * est_sep_single
+            and p.occupancy >= config.dashed_occupancy_min
+        ] if (est_sep_single := max(40.0, 0.12 * (right_outer.x_ref - left_outer.x_ref))) else []
+        beyond_right = [
+            p
+            for p in assigned_peaks
+            if p.x_ref > right_outer.x_ref + 0.35 * est_sep_single
+            and p.occupancy >= config.dashed_occupancy_min
+        ]
+        if sum(1 for p in beyond_left if p.is_solid) >= 1 and len(beyond_left) >= 2:
+            lock_left_shoulder = True
+        if sum(1 for p in beyond_right if p.is_solid) >= 1 and len(beyond_right) >= 2:
+            lock_right_shoulder = True
         boundaries["left_outer"] = fit_boundary(
             left_outer, markings.components, vp, y_probe, "left_outer", "outer", height, config
         )
@@ -1926,33 +2512,70 @@ def detect_lane_regions(
                 height,
                 config,
             )
+    elif len(selected) == 1:
+        # 对向路面仅露出无标线边角时，优雅退化为存活侧的单幅主路（中分带一侧锁定零应急路肩）。
+        surviving = next(iter(selected))
+        inner_b, outer_b, div_bs, lock_outer_sh = _fit_dual_side(surviving, selected[surviving])
+        single_mode = True
+        assigned_peaks = sorted(side_peaks[surviving], key=lambda item: item.theta)
+        lane_counts["single"] = len(div_bs) + 1
+        if surviving == "left":
+            l_src, r_src = outer_b, inner_b
+            lock_left_shoulder = lock_outer_sh
+            lock_right_shoulder = True
+        else:
+            l_src, r_src = inner_b, outer_b
+            lock_left_shoulder = True
+            lock_right_shoulder = lock_outer_sh
+        boundaries["left_outer"] = Boundary(
+            name="left_outer",
+            side="single",
+            kind="outer",
+            theta=l_src.theta,
+            occupancy=l_src.occupancy,
+            coefficients=l_src.coefficients,
+            is_solid=l_src.is_solid,
+            support_labels=l_src.support_labels,
+            far_residual_px=l_src.far_residual_px,
+            corrected=l_src.corrected,
+        )
+        boundaries["right_outer"] = Boundary(
+            name="right_outer",
+            side="single",
+            kind="outer",
+            theta=r_src.theta,
+            occupancy=r_src.occupancy,
+            coefficients=r_src.coefficients,
+            is_solid=r_src.is_solid,
+            support_labels=r_src.support_labels,
+            far_residual_px=r_src.far_residual_px,
+            corrected=r_src.corrected,
+        )
+        for idx, b in enumerate(div_bs):
+            boundaries[f"single_divider_{idx + 1}"] = Boundary(
+                name=f"single_divider_{idx + 1}",
+                side="single",
+                kind="divider",
+                theta=b.theta,
+                occupancy=b.occupancy,
+                coefficients=b.coefficients,
+                is_solid=b.is_solid,
+                support_labels=b.support_labels,
+                far_residual_px=b.far_residual_px,
+                corrected=b.corrected,
+            )
     else:
         for side in ("left", "right"):
-            core = selected[side]
-            if core["inner"] is None or core["outer"] is None:
-                raise LaneRegionError(f"{side} 幅主边界缺失")
-            inner = core["inner"]
-            outer = core["outer"]
-            assert isinstance(inner, PolarPeak) and isinstance(outer, PolarPeak)
-            boundaries[f"{side}_inner"] = fit_boundary(
-                inner, markings.components, vp, y_probe, f"{side}_inner", "inner", height, config
-            )
-            boundaries[f"{side}_outer"] = fit_boundary(
-                outer, markings.components, vp, y_probe, f"{side}_outer", "outer", height, config
-            )
-            dividers = core["dividers"]
-            lane_counts[side] = len(dividers) + 1
-            for index, divider in enumerate(dividers):
-                boundaries[f"{side}_divider_{index + 1}"] = fit_boundary(
-                    divider,
-                    markings.components,
-                    vp,
-                    y_probe,
-                    f"{side}_divider_{index + 1}",
-                    "divider",
-                    height,
-                    config,
-                )
+            inner_b, outer_b, div_bs, lock_sh = _fit_dual_side(side, selected[side])
+            boundaries[f"{side}_inner"] = inner_b
+            boundaries[f"{side}_outer"] = outer_b
+            lane_counts[side] = len(div_bs) + 1
+            for idx, b in enumerate(div_bs):
+                boundaries[f"{side}_divider_{idx + 1}"] = b
+            if side == "left":
+                lock_left_shoulder = lock_sh
+            else:
+                lock_right_shoulder = lock_sh
 
     ref_y = float(road_mask.ref_row)
     main_w_ref = abs(
@@ -1970,32 +2593,62 @@ def detect_lane_regions(
     left_lanes = lane_counts.get("left", lane_counts.get("single", 2))
     right_lanes = lane_counts.get("right", lane_counts.get("single", 2))
 
-    boundaries["pavement_left"] = fit_pavement_edge(
-        road_mask.edge_points_left,
-        "left",
-        vp,
-        y_probe,
-        (height, width),
-        config,
-        outer_boundary=boundaries["left_outer"],
-        inner_boundary=left_inner_for_shoulder,
-        image=image,
-        lane_count=left_lanes,
-        max_shoulder_width_px=max_shoulder,
-    )
-    boundaries["pavement_right"] = fit_pavement_edge(
-        road_mask.edge_points_right,
-        "right",
-        vp,
-        y_probe,
-        (height, width),
-        config,
-        outer_boundary=boundaries["right_outer"],
-        inner_boundary=right_inner_for_shoulder,
-        image=image,
-        lane_count=right_lanes,
-        max_shoulder_width_px=max_shoulder,
-    )
+    if lock_left_shoulder:
+        lo_b = boundaries["left_outer"]
+        boundaries["pavement_left"] = Boundary(
+            name="pavement_left",
+            side="left",
+            kind="pavement",
+            theta=lo_b.theta,
+            occupancy=1.0,
+            coefficients=lo_b.coefficients,
+            is_solid=True,
+            support_labels=(),
+            corrected=lo_b.corrected,
+        )
+    else:
+        boundaries["pavement_left"] = fit_pavement_edge(
+            road_mask.edge_points_left,
+            "left",
+            vp,
+            y_probe,
+            (height, width),
+            config,
+            outer_boundary=boundaries["left_outer"],
+            inner_boundary=left_inner_for_shoulder,
+            image=image,
+            lane_count=left_lanes,
+            max_shoulder_width_px=max_shoulder,
+            allowed_mask=road_allowed_mask,
+        )
+    if lock_right_shoulder:
+        ro_b = boundaries["right_outer"]
+        boundaries["pavement_right"] = Boundary(
+            name="pavement_right",
+            side="right",
+            kind="pavement",
+            theta=ro_b.theta,
+            occupancy=1.0,
+            coefficients=ro_b.coefficients,
+            is_solid=True,
+            support_labels=(),
+            corrected=ro_b.corrected,
+        )
+    else:
+        boundaries["pavement_right"] = fit_pavement_edge(
+            road_mask.edge_points_right,
+            "right",
+            vp,
+            y_probe,
+            (height, width),
+            config,
+            outer_boundary=boundaries["right_outer"],
+            inner_boundary=right_inner_for_shoulder,
+            image=image,
+            lane_count=right_lanes,
+            max_shoulder_width_px=max_shoulder,
+            allowed_mask=road_allowed_mask,
+        )
 
     far = compute_far_extension(
         image, boundaries, vp, (height, width), config, lane_counts=lane_counts

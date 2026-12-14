@@ -69,8 +69,8 @@ class LaneRegionConfig:
     vp_line_distance_px: float = 4.0
     vp_ransac_iterations: int = 4000
     vp_refine_iterations: int = 4
-    vp_x_margin_ratio: float = 0.2
-    vp_y_min_ratio: float = 0.05
+    vp_x_margin_ratio: float = 0.6
+    vp_y_min_ratio: float = -1.2
     vp_y_max_ratio: float = 0.7
     # 中央隔离带护栏边缘：用临时消失点划出中分带楔形后补采。
     use_guardrail_segments: bool = True
@@ -240,6 +240,8 @@ class LaneRegionConfig:
             raise ValueError("vp_ransac_iterations 必须大于 0")
         if self.vp_angle_tolerance_deg <= 0:
             raise ValueError("vp_angle_tolerance_deg 必须大于 0")
+        if not (-3.0 <= self.vp_y_min_ratio < self.vp_y_max_ratio <= 1.0):
+            raise ValueError("vp_y_min_ratio / vp_y_max_ratio 范围非法")
         if self.effective_main_width_px <= 0:
             raise ValueError("effective_main_width_px 必须大于 0")
         if self.reference_width < 160:
