@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aicity-vehicle-removal"
-version = "0.2.0"
-description = "高速固定视角基础模块：帧时域去车 + 车道区域检测"
+version = "0.3.0"
+description = "高速固定视角基础模块：帧时域去车 + 车道区域检测（含 Stage 1 语义与掩码去车冷启动）"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.23",
@@ -13,9 +13,16 @@ dependencies = [
     "Pillow>=9.0",
 ]
 
+[project.optional-dependencies]
+stage1 = [
+    "onnxruntime>=1.16",
+    "huggingface-hub>=0.20",
+]
+
 [project.scripts]
 aicity-clean-road = "vehicle_removal.__main__:main"
 aicity-lane-regions = "lane_regions.__main__:main"
+aicity-stage1 = "lane_regions.stage1:main"
 
 [tool.setuptools]
 packages = ["vehicle_removal", "lane_regions"]

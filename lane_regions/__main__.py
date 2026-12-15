@@ -10,6 +10,7 @@ from . import __version__
 from .config import DEFAULT_CONFIG, LaneRegionConfig
 from .detection import LaneRegionError
 from .pipeline import run_pipeline
+from .stage1 import Stage1Config, run_stage1_pipeline
 from vehicle_removal import DEFAULT_DURATION_S, DEFAULT_FRAME_STEP
 
 
@@ -140,6 +141,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="远/中/近水平结构元宽度，如 9,17,31",
     )
+    parser.add_argument(
+        "--mode",
+        choices=("classic", "stage1"),
+        default="classic",
+        help="检测模式：classic=传统五步法，stage1=画质门控+YOLO掩码去车+SegFormer+逐行B-Spline（默认 classic）",
+    )
+    parser.add_argument(
+        "--seg-variant",
+        choices=("b2_quantized", "b0", "b0_quantized"),
+        default="b2_quantized",
+        help="stage1 模式使用的 SegFormer ONNX 变体（默认 b2_quantized）",
+    )
+    parser.add_argument(
+        "--max-frames",
+        type=int,
+        default=16,
+        help="stage1 模式掩码去车最大采样推理帧数（默认 16）",
+    )
+    parser.add_argument(
+        "--force-dehaze",
+        action="store_true",
+        help="stage1 模式强制开启雾天去雾增强",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
@@ -169,6 +193,44 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     output_dir = args.output_dir or Path("outputs") / "lane_regions" / video.stem
+    if args.mode == "stage1":
+        stage1_cfg = Stage1Config(
+            duration_s=args.duration,
+            frame_step=max(args.step, 1),
+            max_frames=args.max_frames,
+            segformer_variant=args.seg_variant,
+            force_dehaze=args.force_dehaze,
+        )
+        try:
+            s1_out = run_stage1_pipeline(
+                video,
+                output_dir,
+                start_time_s=args.start,
+                config=stage1_cfg,
+                font_path=str(args.font) if args.font else None,
+            )
+        except (OSError, ValueError, FileNotFoundError, ImportError) as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 2
+        res = s1_out.result
+        print()
+        print(f"[Stage 1] 状态：{res.status} | region_version={res.region_version} | 天气：{res.quality.status}")
+        print(f"耗时：{res.timing_s}")
+        if res.status == "ready":
+            total_eff = 0.0
+            for reg in res.regions.values():
+                total_eff += reg.effective_area_ratio
+                lc = f"，{reg.lane_count} 车道" if reg.lane_count else ""
+                print(
+                    f"  {reg.name:<8s} 全 {reg.area_ratio * 100:5.1f}% / 有效 {reg.effective_area_ratio * 100:5.1f}%  "
+                    f"顶宽 {reg.top_width_px:6.1f}px / 底宽 {reg.bottom_width_px:6.1f}px{lc}"
+                )
+            print(f"  区域合计（{len(res.regions)} 区）：有效 {total_eff * 100:.1f}% 画面")
+        else:
+            print(f"门控说明：{res.quality.reason}")
+        print(f"输出目录：{s1_out.output_dir.resolve()}")
+        return 0
+
     try:
         output = run_pipeline(
             video,
